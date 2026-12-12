@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.8
+   Tijdregistratie – v0.9
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -883,7 +883,17 @@ function toonInstellingen() {
       <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
       <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
     </section>
-    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.8</p>
+    <section class="kaart">
+      <h3 style="margin:0 0 4px">Delen testen</h3>
+      <p class="zacht klein" style="margin:0 0 12px">Tijdelijke test om uit te zoeken of je toestel bijlagen kan delen. Tik de knoppen één voor één aan; annuleer gerust in het menu dat opent.</p>
+      <div class="knoppen" style="flex-direction:column">
+        <button class="knop" data-test="tekst">1. Tekst delen</button>
+        <button class="knop" data-test="een">2. Eén bestand (.txt)</button>
+        <button class="knop" data-test="twee">3. Back-up (.txt + .csv)</button>
+      </div>
+      <pre id="test-uit" class="klein" style="white-space:pre-wrap;word-break:break-word;background:#f5f5f5;border-radius:10px;padding:10px;margin:12px 0 0;font-size:12px"></pre>
+    </section>
+    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.9</p>
   `;
   $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
   $('#bk-exp').onclick = () => {
@@ -906,6 +916,27 @@ function toonInstellingen() {
   $('#slot-min').onchange = e => { const sl = slotLaden(); sl.minuten = +e.target.value; slotBewaren(sl); toast('Opgeslagen'); };
   $('#ww-wijzig').onclick = toonWachtwoordWijzigen;
   $('#nu-slot').onclick = vergrendelen;
+  // --- Delen testen: bestanden vooraf klaarzetten, zodat de tik meteen share() aanroept ---
+  const uit = $('#test-uit');
+  const log = t => { uit.textContent += t + '\n'; };
+  const testTxt = () => new File(['Test Tijdregistratie ' + nu()], 'test-tijdregistratie.txt', { type: 'text/plain' });
+  const testCsv = () => new File(['Datum;Klant\n12/12/2026;Test'], 'test-uren.csv', { type: 'text/csv' });
+  const testData = {
+    tekst: { title: 'Test Tijdregistratie', text: 'Dit is een test van Tijdregistratie.' },
+    een: { files: [testTxt()] },
+    twee: { files: [testTxt(), testCsv()], title: 'Test back-up', text: 'Test back-up Tijdregistratie' },
+  };
+  log(`share: ${typeof navigator.share} · canShare: ${typeof navigator.canShare} · beveiligd: ${window.isSecureContext} · ${matchMedia('(display-mode: standalone)').matches ? 'geïnstalleerd' : 'browser'}`);
+  log((navigator.userAgent.match(/(Android [\d.]+|Chrome\/[\d.]+)/g) || []).join(' · '));
+  $$('[data-test]').forEach(knop => knop.onclick = () => {
+    const naam = knop.dataset.test, data = testData[naam];
+    let kan = '?';
+    try { kan = navigator.canShare ? navigator.canShare(data) : 'n.v.t.'; } catch (e) { kan = 'fout ' + e.name; }
+    if (!navigator.share) { log(`${naam}: navigator.share ontbreekt`); return; }
+    navigator.share(data)
+      .then(() => log(`${naam}: ✔ gelukt (canShare=${kan})`))
+      .catch(e => log(`${naam}: ✖ ${e.name}: ${e.message} (canShare=${kan})`));
+  });
   $('#wis').onclick = () => {
     if (!confirm('ALLE klanten en registraties wissen? Dit kan niet ongedaan gemaakt worden.')) return;
     if (prompt('Typ WISSEN om te bevestigen') !== 'WISSEN') return;

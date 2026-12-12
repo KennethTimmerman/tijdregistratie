@@ -2,7 +2,7 @@
    Strategie "eerst netwerk": met internet krijg je altijd de nieuwste
    versie, zonder internet de laatst bewaarde. Je gegevens zelf staan
    niet hier maar in de opslag van de browser op je gsm. */
-const CACHE = 'tijdregistratie-v8';
+const CACHE = 'tijdregistratie-v9';
 const BESTANDEN = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-32.png', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
