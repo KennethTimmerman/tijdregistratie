@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.7
+   Tijdregistratie – v0.8
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -804,8 +804,9 @@ function csvInhoud(regs) {
    Twee bijlagen: .json om terug te zetten, .csv om te lezen in Excel.
    Lukt delen niet (bv. op de pc), dan worden beide bestanden gedownload. */
 async function verstuurBackup() {
-  // Alles synchroon voorbereiden: het deelmenu mag maar openen kort na de tik
-  // van de gebruiker, dus vóór navigator.share() staat geen enkele "await".
+  // Back-up = 2 bestanden downloaden (.json om terug te zetten, .csv voor Excel)
+  // en de mail-app openen met onderwerp en tekst. Het deelmenu (Web Share)
+  // werd bewust weggelaten: Chrome op Android weigerde het op sommige toestellen.
   const datum = vandaag();
   const jsonTekst = JSON.stringify(db, null, 2);
   const csvTekst = csvInhoud(db.registraties);
@@ -819,58 +820,19 @@ async function verstuurBackup() {
     `Terugzetten: open de app > Instellingen > Back-up terugzetten en kies het back-upbestand (.json of .txt).`;
   const gelukt = () => { db.instellingen.laatsteBackup = nu(); bewaar(); };
 
-  // Niet elke browser deelt elk bestandstype (Chrome op Android weigert .json),
-  // dus proberen we van ruim naar eenvoudig.
-  const csvBestand = () => new File([csvTekst], naamCsv, { type: 'text/csv' });
-  const pogingen = [
-    [new File([jsonTekst], naamJson + '.json', { type: 'application/json' }), csvBestand()],
-    [new File([jsonTekst], naamJson + '.txt', { type: 'text/plain' }), csvBestand()],
-    [new File([jsonTekst], naamJson + '.txt', { type: 'text/plain' })],
-  ];
-  let bijlagen = null, reden = '';
-  if (!navigator.share) reden = 'navigator.share ontbreekt';
-  else if (!navigator.canShare) reden = 'navigator.canShare ontbreekt';
-  else {
-    bijlagen = pogingen.find(f => { try { return navigator.canShare({ files: f }); } catch { return false; } }) || null;
-    if (!bijlagen) reden = 'canShare weigert de bestanden';
-  }
-  // Stap 2 apart: een eigen knop "Delen", zodat navigator.share() rechtstreeks
-  // op een verse tik draait (anders weigert Chrome soms met NotAllowedError).
-  if (bijlagen) {
-    return new Promise(klaar => {
-      openModal(`
-        <h3>Back-up klaar</h3>
-        <p>${bijlagen.length} bestand${bijlagen.length === 1 ? '' : 'en'} klaar om te versturen. Tik op <b>Delen</b> en kies Gmail of Outlook.</p>`,
-        'Delen', () => {
-          navigator.share({ files: bijlagen, title: onderwerp, text: tekst })
-            .then(() => { gelukt(); toast('Back-up verstuurd'); klaar(true); })
-            .catch(e => {
-              if (e.name === 'AbortError') { toast('Back-up geannuleerd'); klaar(false); return; }
-              console.warn('Delen mislukt, val terug op downloaden + mail', e);
-              setTimeout(() => terugval(`${e.name}: ${e.message}`), 50); klaar(true);
-            });
-        });
-    });
-  }
-  terugval(reden);
-  return true;
-
-  function terugval(reden) {
-  // Terugval: bestanden downloaden en de mail-app openen met onderwerp en tekst.
   download(naamJson + '.json', jsonTekst, 'application/json');
   setTimeout(() => download(naamCsv, csvTekst, 'text/csv;charset=utf-8'), 400);
   gelukt();
   const mailTekst = tekst + `\n\nBijlagen (staan in je map Downloads):\n- ${naamJson}.json\n- ${naamCsv}`;
   openModal(`
-    <h3>Bestanden gedownload</h3>
-    <p>Je toestel laat niet toe om ze rechtstreeks te delen. De 2 bestanden staan nu in je map <b>Downloads</b>:</p>
+    <h3>Back-up klaar</h3>
+    <p>De 2 bestanden staan in je map <b>Downloads</b>:</p>
     <p class="klein" style="color:var(--tekst)">• ${naamJson}.json<br>• ${naamCsv}</p>
-    <p>Tik op <b>Mail openen</b> en voeg beide bestanden toe als bijlage (paperclip).</p>
-    <p class="klein zacht" style="font-size:11px;word-break:break-word">Technische info: ${esc(reden)} · ${esc((navigator.userAgent.match(/(Chrome|SamsungBrowser|Firefox|Version)\/[\d.]+/g) || []).join(' ') || navigator.userAgent.slice(0, 80))}${matchMedia('(display-mode: standalone)').matches ? ' · geïnstalleerd' : ' · browser'}</p>`,
+    <p>Tik op <b>Mail openen</b>, vul je e-mailadres in en voeg beide bestanden toe als bijlage (paperclip → Downloads).</p>`,
     'Mail openen', () => {
       location.href = `mailto:?subject=${encodeURIComponent(onderwerp)}&body=${encodeURIComponent(mailTekst)}`;
     });
-  }
+  return true;
 }
 
 function backupHerinnering() {
@@ -891,7 +853,7 @@ function toonInstellingen() {
   view.innerHTML = `
     <section class="kaart">
       <h3 style="margin:0 0 4px">Back-up</h3>
-      <p class="zacht klein" style="margin:0 0 14px">Alle gegevens staan enkel op dit toestel. Stuur elke week een back-up naar je eigen e-mailadres: kies Gmail of Outlook in het menu dat opent. Na ${BACKUP_DAGEN} dagen krijg je een herinnering op het dashboard.
+      <p class="zacht klein" style="margin:0 0 14px">Alle gegevens staan enkel op dit toestel. Stuur elke week een back-up naar je eigen e-mailadres: de app downloadt 2 bestanden en opent je mail, jij voegt ze toe als bijlage. Na ${BACKUP_DAGEN} dagen krijg je een herinnering op het dashboard.
         ${laatste ? `<br>Laatste back-up: ${new Date(laatste).toLocaleString('nl-BE')}` : '<br><b style="color:var(--gevaar)">Nog geen back-up gemaakt.</b>'}</p>
       <button class="knop primair vol" id="bk-mail">Back-up versturen (mail)</button>
       <button class="knop vol" id="bk-exp" style="margin-top:10px">Enkel downloaden (.json)</button>
@@ -921,7 +883,7 @@ function toonInstellingen() {
       <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
       <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
     </section>
-    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.7</p>
+    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.8</p>
   `;
   $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
   $('#bk-exp').onclick = () => {
