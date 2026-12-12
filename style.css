@@ -242,3 +242,9 @@ main {
 body.vergrendeld .topbar, body.vergrendeld .tabbar, body.vergrendeld .fab, body.vergrendeld main { visibility: hidden; }
 .veld-inline { display: flex; align-items: center; gap: 10px; font-size: 14px; }
 .veld-inline select { padding: 8px 10px; border: 1px solid var(--lijn); border-radius: 10px; font: inherit; background: #fff; }
+
+/* Navigatie & verplaatsing */
+.nav-knoppen { display: flex; gap: 8px; margin-top: 10px; }
+.nav-knoppen .knop { flex: 1; min-height: 42px; font-size: 14px; }
+.verpl-regel { margin: -4px 4px 12px; font-size: 13.5px; color: var(--zacht); }
+.verpl-regel b { color: var(--tekst); }

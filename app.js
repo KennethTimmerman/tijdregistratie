@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.10
+   Tijdregistratie – v0.11
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -135,11 +135,32 @@ function filterRegs(f) {
   ).sort(sorteerRegs);
 }
 
+/* ---------------- Adres, navigatie, verplaatsing ---------------- */
+const getalOf0 = v => { const n = parseFloat(String(v ?? '').replace(',', '.')); return Number.isFinite(n) && n > 0 ? n : 0; };
+const fmtKm = km => km.toLocaleString('nl-BE', { maximumFractionDigits: 1 }) + ' km';
+const fmtEuro = e => e.toLocaleString('nl-BE', { style: 'currency', currency: 'EUR' });
+const getalVeld = n => n ? String(n).replace('.', ',') : '';
+function navKnoppen(adres) {
+  if (!adres) return '';
+  const q = encodeURIComponent(adres);
+  return `<div class="nav-knoppen">
+    <a class="knop" href="https://www.google.com/maps/dir/?api=1&destination=${q}" target="_blank" rel="noopener">🗺️ Google Maps</a>
+    <a class="knop" href="https://waze.com/ul?q=${q}&navigate=yes" target="_blank" rel="noopener">🚗 Waze</a>
+  </div>`;
+}
+function werfadressenVan(klantId) {
+  const k = klantVan(klantId);
+  const lijst = [k?.adres, ...db.registraties.filter(r => r.klantId === klantId).sort(sorteerRegs).map(r => r.werfadres)];
+  return [...new Set(lijst.filter(Boolean))];
+}
+
 function totalen(regs) {
-  const t = { totaal: 0, binnen: 0, buiten: 0, niet_gefactureerd: 0, gefactureerd: 0, betaald: 0, aantal: regs.length };
+  const t = { totaal: 0, binnen: 0, buiten: 0, niet_gefactureerd: 0, gefactureerd: 0, betaald: 0, aantal: regs.length, km: 0, verplaatsing: 0 };
   for (const r of regs) {
     const n = netto(r);
     t.totaal += n;
+    t.km += r.km || 0;
+    t.verplaatsing += r.verplaatsing || 0;
     t[r.binnenOfferte ? 'binnen' : 'buiten'] += n;
     t[r.status] += n;
   }
@@ -167,7 +188,7 @@ function labels(r) {
 function regItem(r, { metKlant = true, metDatum = false, checkbox = false } = {}) {
   const tijd = `${minNaarTijd(r.start)}–${minNaarTijd(r.einde)}${r.pauze ? ' · pauze ' + fmtUren(r.pauze) : ''}`;
   const titel = metKlant ? esc(klantNaam(r.klantId)) : esc(tijd);
-  const sub = [metDatum ? fmtDatum(r.datum) : '', metKlant ? tijd : '', r.omschrijving || r.opmerkingen || '']
+  const sub = [metDatum ? fmtDatum(r.datum) : '', metKlant ? tijd : '', r.km ? fmtKm(r.km) : '', r.omschrijving || r.opmerkingen || '']
     .filter(Boolean).map(esc).join(' · ');
   return `
     <div class="item" data-reg="${r.id}">
@@ -223,7 +244,13 @@ function totaalBlok(t, titel = 'Totaal gepresteerd', klantId = '') {
           <div class="stat-l">${STATUS_KORT[s]}</div>
           <div class="stat-v">${fmtDec(t[s])}</div>
         </a>`).join('')}
-    </div>`;
+    </div>
+    ${verplaatsingRegel(t)}`;
+}
+
+function verplaatsingRegel(t) {
+  if (!t.km && !t.verplaatsing) return '';
+  return `<div class="verpl-regel">🚗 ${[t.km ? `<b>${fmtKm(t.km)}</b> gereden` : '', t.verplaatsing ? `<b>${fmtEuro(t.verplaatsing)}</b> verplaatsingskosten` : ''].filter(Boolean).join(' · ')}</div>`;
 }
 
 function bindRegKliks(el) {
@@ -389,7 +416,10 @@ function toonKlant(id) {
         ${k.contactpersoon ? `<span>👤 ${esc(k.contactpersoon)}</span>` : ''}
         ${k.email ? `<a href="mailto:${esc(k.email)}">✉️ ${esc(k.email)}</a>` : ''}
         ${k.telefoon ? `<a href="tel:${esc(k.telefoon.replace(/\s/g, ''))}">📞 ${esc(k.telefoon)}</a>` : ''}
+        ${k.adres ? `<span>📍 ${esc(k.adres)}</span>` : ''}
+        ${k.afstandKm || k.verplaatsingskost ? `<span>🚗 Standaard: ${[k.afstandKm ? fmtKm(k.afstandKm) : '', k.verplaatsingskost ? fmtEuro(k.verplaatsingskost) : ''].filter(Boolean).join(' · ')} per verplaatsing</span>` : ''}
       </div>
+      ${navKnoppen(k.adres)}
       ${k.opmerkingen ? `<div class="opm">${esc(k.opmerkingen)}</div>` : ''}
       <div class="knoppen" style="margin-top:14px">
         <a class="knop" href="#/klant-bewerken/${k.id}">Bewerken</a>
@@ -410,7 +440,7 @@ function toonKlant(id) {
 
 function toonKlantForm(id) {
   const bestaand = id ? klantVan(id) : null;
-  const k = bestaand || { naam: '', btw: '', contactpersoon: '', email: '', telefoon: '', opmerkingen: '', actief: true };
+  const k = bestaand || { naam: '', btw: '', contactpersoon: '', email: '', telefoon: '', adres: '', afstandKm: 0, verplaatsingskost: 0, opmerkingen: '', actief: true };
   kader({ titel: bestaand ? 'Klant bewerken' : 'Nieuwe klant', tab: 'klanten', terugKnop: true });
 
   view.innerHTML = `
@@ -420,6 +450,12 @@ function toonKlantForm(id) {
       <label>Contactpersoon<input name="contactpersoon" value="${esc(k.contactpersoon)}" autocomplete="name"></label>
       <label>E-mailadres<input name="email" type="email" value="${esc(k.email)}" inputmode="email" autocomplete="email"></label>
       <label>Telefoonnummer<input name="telefoon" type="tel" value="${esc(k.telefoon)}" autocomplete="tel"></label>
+      <label>Adres<input name="adres" value="${esc(k.adres || '')}" placeholder="Straat nr, postcode gemeente" autocomplete="street-address"></label>
+      <div class="rij2">
+        <label>Afstand (km heen + terug)<input name="afstandKm" inputmode="decimal" value="${getalVeld(k.afstandKm)}" placeholder="bv. 24"></label>
+        <label>Vaste verplaatsingskost (€)<input name="verplaatsingskost" inputmode="decimal" value="${getalVeld(k.verplaatsingskost)}" placeholder="bv. 15"></label>
+      </div>
+      <p class="zacht klein" style="margin:-6px 0 14px">Wordt automatisch ingevuld bij een nieuwe registratie voor deze klant. Laat leeg als het niet van toepassing is.</p>
       <label>Algemene opmerkingen<textarea name="opmerkingen">${esc(k.opmerkingen)}</textarea></label>
       ${bestaand ? `<label class="schakel" style="color:var(--tekst)"><input type="checkbox" name="actief" ${k.actief ? 'checked' : ''} style="width:22px;min-height:0;margin:0"> Actieve klant</label>` : ''}
       <div class="melding fout" id="fout" hidden></div>
@@ -444,11 +480,11 @@ function toonKlantForm(id) {
     }
     let doel;
     if (bestaand) {
-      Object.assign(bestaand, { naam: g.naam, btw: g.btw, contactpersoon: g.contactpersoon, email: g.email, telefoon: g.telefoon, opmerkingen: g.opmerkingen, actief: fd.has('actief'), gewijzigdOp: nu() });
+      Object.assign(bestaand, { naam: g.naam, btw: g.btw, contactpersoon: g.contactpersoon, email: g.email, telefoon: g.telefoon, adres: g.adres, afstandKm: getalOf0(g.afstandKm), verplaatsingskost: getalOf0(g.verplaatsingskost), opmerkingen: g.opmerkingen, actief: fd.has('actief'), gewijzigdOp: nu() });
       doel = bestaand.id;
     } else {
       doel = nieuwId();
-      db.klanten.push({ id: doel, naam: g.naam, btw: g.btw, contactpersoon: g.contactpersoon, email: g.email, telefoon: g.telefoon, opmerkingen: g.opmerkingen, actief: true, aangemaaktOp: nu(), gewijzigdOp: nu() });
+      db.klanten.push({ id: doel, naam: g.naam, btw: g.btw, contactpersoon: g.contactpersoon, email: g.email, telefoon: g.telefoon, adres: g.adres, afstandKm: getalOf0(g.afstandKm), verplaatsingskost: getalOf0(g.verplaatsingskost), opmerkingen: g.opmerkingen, actief: true, aangemaaktOp: nu(), gewijzigdOp: nu() });
     }
     bewaar();
     toast('Klant opgeslagen');
@@ -486,6 +522,8 @@ function toonUren() {
       <span>${t.aantal} registratie${t.aantal === 1 ? '' : 's'}</span>
       <span>Totaal <b>${fmtUren(t.totaal)}</b> (${fmtDec(t.totaal)})</span>
       <span>Buiten offerte <b>${fmtUren(t.buiten)}</b></span>
+      ${t.km ? `<span>Km <b>${fmtKm(t.km)}</b></span>` : ''}
+      ${t.verplaatsing ? `<span>Verplaatsing <b>${fmtEuro(t.verplaatsing)}</b></span>` : ''}
     </div>
     ${regs.length ? regLijstPerDag(regs) : `<div class="kaart leeg" style="margin-top:12px">Geen registraties voor deze filters.</div>`}
     ${regs.length ? `<button class="knop vol" id="csv" style="margin-top:4px">Exporteer deze lijst (CSV voor Excel)</button>` : ''}
@@ -514,6 +552,8 @@ function toonRegForm(id, presetKlant) {
     start: inst.laatsteStart ?? 480, einde: inst.laatsteEinde ?? 1020, pauze: 30,
     binnenOfferte: null, omschrijving: '', opmerkingen: '', status: 'niet_gefactureerd',
     factuurnummer: '', factuurdatum: '', betaaldatum: '',
+    werfadres: klantVan(standaardKlant)?.adres || '',
+    km: klantVan(standaardKlant)?.afstandKm || 0, verplaatsing: klantVan(standaardKlant)?.verplaatsingskost || 0,
   };
   kader({ titel: bestaand ? 'Registratie bewerken' : 'Nieuwe registratie', tab: 'uren', terugKnop: true });
 
@@ -558,6 +598,14 @@ function toonRegForm(id, presetKlant) {
       </label>
       <label>Opmerkingen<textarea name="opmerkingen" placeholder="Optioneel">${esc(r.opmerkingen)}</textarea></label>
 
+      <label>Werfadres<input name="werfadres" list="werf-lijst" value="${esc(r.werfadres || '')}" placeholder="Straat nr, postcode gemeente" autocomplete="off"></label>
+      <datalist id="werf-lijst"></datalist>
+      <div id="werf-nav" style="margin:-6px 0 14px"></div>
+      <div class="rij2">
+        <label>Kilometers<input name="km" inputmode="decimal" value="${getalVeld(r.km)}" placeholder="0" data-slot></label>
+        <label>Verplaatsingskost (€)<input name="verplaatsing" inputmode="decimal" value="${getalVeld(r.verplaatsing)}" placeholder="0" data-slot></label>
+      </div>
+
       <div class="veld">Facturatiestatus
         <div class="seg">
           ${STATUSSEN.map(s => `<label><input type="radio" name="status" value="${s}" ${r.status === s ? 'checked' : ''}><span>${STATUS_KORT[s]}</span></label>`).join('')}
@@ -599,6 +647,27 @@ function toonRegForm(id, presetKlant) {
   $('#ontgrendel').onclick = () => { vergrendeld = false; zetSlot(); };
   zetSlot(); bijwerken();
 
+  // Werfadres: suggesties per klant + navigatieknoppen
+  const aangeraakt = new Set();
+  ['werfadres', 'km', 'verplaatsing'].forEach(n => form.elements[n].addEventListener('input', () => aangeraakt.add(n)));
+  function werfBijwerken() {
+    const kid = form.elements.klantId.value;
+    $('#werf-lijst').innerHTML = werfadressenVan(kid).map(a => `<option value="${esc(a)}">`).join('');
+    $('#werf-nav').innerHTML = navKnoppen(form.elements.werfadres.value.trim());
+  }
+  form.elements.werfadres.addEventListener('input', werfBijwerken);
+  form.elements.klantId.addEventListener('change', () => {
+    // Bij een andere klant: standaardwaarden van die klant invullen, tenzij je ze zelf al aanpaste
+    const k = klantVan(form.elements.klantId.value);
+    if (!bestaand && k) {
+      if (!aangeraakt.has('werfadres')) form.elements.werfadres.value = k.adres || '';
+      if (!aangeraakt.has('km')) form.elements.km.value = getalVeld(k.afstandKm);
+      if (!aangeraakt.has('verplaatsing')) form.elements.verplaatsing.value = getalVeld(k.verplaatsingskost);
+    }
+    werfBijwerken();
+  });
+  werfBijwerken();
+
   form.onsubmit = e => {
     e.preventDefault();
     const el = form.elements;
@@ -614,6 +683,9 @@ function toonRegForm(id, presetKlant) {
       binnenOfferte: offerte === 'ja',
       omschrijving: offerte === 'nee' ? el.omschrijving.value.trim() : '',
       opmerkingen: el.opmerkingen.value.trim(),
+      werfadres: el.werfadres.value.trim(),
+      km: getalOf0(el.km.value),
+      verplaatsing: getalOf0(el.verplaatsing.value),
       status,
       factuurnummer: status === 'niet_gefactureerd' ? '' : el.factuurnummer.value.trim(),
       factuurdatum: status === 'niet_gefactureerd' ? '' : el.factuurdatum.value,
@@ -791,11 +863,14 @@ function backupNodig() {
 
 function csvInhoud(regs) {
   const kop = ['Datum', 'Klant', 'Startuur', 'Einduur', 'Pauze', 'Netto (u:mm)', 'Netto (uren)', 'Binnen offerte',
-    'Omschrijving', 'Opmerkingen', 'Facturatiestatus', 'Factuurnummer', 'Factuurdatum', 'Betaaldatum'];
+    'Omschrijving', 'Opmerkingen', 'Werfadres', 'Kilometers', 'Verplaatsingskost (EUR)',
+    'Facturatiestatus', 'Factuurnummer', 'Factuurdatum', 'Betaaldatum'];
   const rijen = [...regs].sort((a, b) => a.datum.localeCompare(b.datum) || a.start - b.start).map(r => [
     fmtDatum(r.datum), klantNaam(r.klantId), minNaarTijd(r.start), minNaarTijd(r.einde), fmtUren(r.pauze),
     fmtUren(netto(r)), (netto(r) / 60).toFixed(2).replace('.', ','), r.binnenOfferte ? 'Ja' : 'Nee',
-    r.omschrijving, r.opmerkingen, STATUS_LABEL[r.status], r.factuurnummer, fmtDatum(r.factuurdatum), fmtDatum(r.betaaldatum),
+    r.omschrijving, r.opmerkingen, r.werfadres || '', r.km ? String(r.km).replace('.', ',') : '',
+    r.verplaatsing ? r.verplaatsing.toFixed(2).replace('.', ',') : '',
+    STATUS_LABEL[r.status], r.factuurnummer, fmtDatum(r.factuurdatum), fmtDatum(r.betaaldatum),
   ]);
   return '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n');
 }
@@ -925,7 +1000,7 @@ function toonInstellingen() {
       <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
       <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
     </section>
-    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.10</p>
+    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.11</p>
   `;
   $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
   $('#bk-exp').onclick = () => {
@@ -957,12 +1032,12 @@ function toonInstellingen() {
 
 /* ---------------- Voorbeeldgegevens ---------------- */
 function laadDemo() {
-  const k = (naam, btw, contactpersoon, email, telefoon, opmerkingen = '') =>
-    ({ id: nieuwId(), naam, btw, contactpersoon, email, telefoon, opmerkingen, actief: true, aangemaaktOp: nu(), gewijzigdOp: nu() });
+  const k = (naam, btw, contactpersoon, email, telefoon, adres, afstandKm, verplaatsingskost, opmerkingen = '') =>
+    ({ id: nieuwId(), naam, btw, contactpersoon, email, telefoon, adres, afstandKm, verplaatsingskost, opmerkingen, actief: true, aangemaaktOp: nu(), gewijzigdOp: nu() });
   const klanten = [
-    k('Bakkerij Peeters', 'BE0401234560', 'Jan Peeters', 'jan@bakkerijpeeters.be', '+32 470 12 34 56', 'Offerte 2026-014: renovatie winkel.'),
-    k('Garage Willems', 'BE0812345603', 'Sofie Willems', 'sofie@garagewillems.be', '+32 478 98 76 54'),
-    k('Gemeente Voorbeeld', 'BE0207654333', 'Dienst Patrimonium', 'patrimonium@voorbeeld.be', '+32 3 123 45 67', 'Raamcontract onderhoud.'),
+    k('Bakkerij Peeters', 'BE0401234560', 'Jan Peeters', 'jan@bakkerijpeeters.be', '+32 470 12 34 56', 'Kerkstraat 12, 9000 Gent', 24, 0, 'Offerte 2026-014: renovatie winkel.'),
+    k('Garage Willems', 'BE0812345603', 'Sofie Willems', 'sofie@garagewillems.be', '+32 478 98 76 54', 'Industrieweg 5, 9800 Deinze', 36, 15),
+    k('Gemeente Voorbeeld', 'BE0207654333', 'Dienst Patrimonium', 'patrimonium@voorbeeld.be', '+32 3 123 45 67', 'Marktplein 1, 9300 Aalst', 52, 0, 'Raamcontract onderhoud.'),
   ];
   db.klanten.push(...klanten);
   const extra = ['Extra stopcontacten keuken', 'Herstelling na waterschade', 'Bijkomende verlichting buiten', 'Spoedinterventie'];
@@ -979,6 +1054,7 @@ function laadDemo() {
     db.registraties.push({
       id: nieuwId(), klantId: kl.id, datum: isoDatum(dt), start, einde, pauze: einde - start > 300 ? 30 : 0,
       binnenOfferte: binnen, omschrijving: binnen ? '' : extra[i % extra.length], opmerkingen: '',
+      werfadres: kl.adres, km: kl.afstandKm, verplaatsing: kl.verplaatsingskost,
       status: leeftijd > 30 ? 'betaald' : leeftijd > 14 ? 'gefactureerd' : 'niet_gefactureerd',
       factuurnummer: leeftijd > 14 ? 'F2026-' + pad(10 + Math.floor(leeftijd / 15)) : '',
       factuurdatum: leeftijd > 14 ? isoDatum(new Date(dt.getFullYear(), dt.getMonth(), dt.getDate() + 3)) : '',
