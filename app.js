@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.9
+   Tijdregistratie – v0.10
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -804,9 +804,10 @@ function csvInhoud(regs) {
    Twee bijlagen: .json om terug te zetten, .csv om te lezen in Excel.
    Lukt delen niet (bv. op de pc), dan worden beide bestanden gedownload. */
 async function verstuurBackup() {
-  // Back-up = 2 bestanden downloaden (.json om terug te zetten, .csv voor Excel)
-  // en de mail-app openen met onderwerp en tekst. Het deelmenu (Web Share)
-  // werd bewust weggelaten: Chrome op Android weigerde het op sommige toestellen.
+  // Stap 1 (deze tik): alles klaarzetten en een venster tonen.
+  // Stap 2 (tik op "Versturen"): navigator.share() als allereerste actie,
+  // met bestanden die al klaarstaan. Zo aanvaardt Chrome op Android het deelmenu
+  // (getest op OnePlus/Chrome 158: .txt + .csv met titel en tekst werkt).
   const datum = vandaag();
   const jsonTekst = JSON.stringify(db, null, 2);
   const csvTekst = csvInhoud(db.registraties);
@@ -817,22 +818,63 @@ async function verstuurBackup() {
   const tekst = `Back-up Tijdregistratie van ${fmtDatum(datum)}\n` +
     `${db.klanten.length} klanten, ${db.registraties.length} registraties, ${fmtDec(t.totaal)} in totaal.\n` +
     `Nog te factureren: ${fmtDec(t.niet_gefactureerd)}.\n\n` +
-    `Terugzetten: open de app > Instellingen > Back-up terugzetten en kies het back-upbestand (.json of .txt).`;
+    `Terugzetten: open de app > Instellingen > Back-up terugzetten en kies het back-upbestand (.txt of .json).`;
   const gelukt = () => { db.instellingen.laatsteBackup = nu(); bewaar(); };
 
-  download(naamJson + '.json', jsonTekst, 'application/json');
-  setTimeout(() => download(naamCsv, csvTekst, 'text/csv;charset=utf-8'), 400);
-  gelukt();
-  const mailTekst = tekst + `\n\nBijlagen (staan in je map Downloads):\n- ${naamJson}.json\n- ${naamCsv}`;
-  openModal(`
-    <h3>Back-up klaar</h3>
-    <p>De 2 bestanden staan in je map <b>Downloads</b>:</p>
-    <p class="klein" style="color:var(--tekst)">• ${naamJson}.json<br>• ${naamCsv}</p>
-    <p>Tik op <b>Mail openen</b>, vul je e-mailadres in en voeg beide bestanden toe als bijlage (paperclip → Downloads).</p>`,
-    'Mail openen', () => {
-      location.href = `mailto:?subject=${encodeURIComponent(onderwerp)}&body=${encodeURIComponent(mailTekst)}`;
-    });
-  return true;
+  // Chrome op Android deelt geen .json, dus de back-up gaat als .txt (zelfde inhoud).
+  const bijlagen = [
+    new File([jsonTekst], naamJson + '.txt', { type: 'text/plain' }),
+    new File([csvTekst], naamCsv, { type: 'text/csv' }),
+  ];
+  let kanDelen = false;
+  try { kanDelen = !!(navigator.share && navigator.canShare && navigator.canShare({ files: bijlagen })); } catch { kanDelen = false; }
+
+  const m = $('#modal');
+  m.innerHTML = `<div class="modal-in">
+      <h3>Back-up klaar</h3>
+      <p>${db.klanten.length} klanten · ${db.registraties.length} registraties.<br>
+      ${kanDelen ? 'Tik op <b>Versturen</b> en kies <b>Gmail</b> (of Outlook). Beide bestanden zitten er al als bijlage in.'
+                 : 'Tik op <b>Downloaden + mail</b>: de bestanden komen in Downloads en je mail opent.'}</p>
+      <div class="knoppen">
+        <button type="button" class="knop" id="bk-annuleer">Annuleren</button>
+        <button type="button" class="knop primair" id="bk-ga">${kanDelen ? 'Versturen' : 'Downloaden + mail'}</button>
+      </div>
+    </div>`;
+  m.hidden = false;
+  m.onclick = e => { if (e.target === m) sluitModal(); };
+
+  return new Promise(klaar => {
+    $('#bk-annuleer').onclick = () => { sluitModal(); klaar(false); };
+    $('#bk-ga').onclick = () => {
+      if (kanDelen) {
+        navigator.share({ files: bijlagen, title: onderwerp, text: tekst })   // eerste actie na de tik
+          .then(() => { gelukt(); sluitModal(); toast('Back-up verstuurd'); klaar(true); })
+          .catch(e => {
+            if (e.name === 'AbortError') { toast('Niet verstuurd'); return; }   // venster blijft open: opnieuw proberen kan
+            console.warn('Delen mislukt', e);
+            downloadEnMail(`${e.name}: ${e.message}`); klaar(true);
+          });
+      } else {
+        downloadEnMail(''); klaar(true);
+      }
+    };
+  });
+
+  function downloadEnMail(reden) {
+    download(naamJson + '.json', jsonTekst, 'application/json');
+    setTimeout(() => download(naamCsv, csvTekst, 'text/csv;charset=utf-8'), 400);
+    gelukt();
+    const mailTekst = tekst + `\n\nBijlagen (staan in je map Downloads):\n- ${naamJson}.json\n- ${naamCsv}`;
+    openModal(`
+      <h3>Bestanden gedownload</h3>
+      <p>De 2 bestanden staan in je map <b>Downloads</b>:</p>
+      <p class="klein" style="color:var(--tekst)">• ${naamJson}.json<br>• ${naamCsv}</p>
+      <p>Tik op <b>Mail openen</b> en voeg beide bestanden toe als bijlage (paperclip → Downloads).</p>
+      ${reden ? `<p class="klein zacht" style="font-size:11px">Technische info: ${esc(reden)}</p>` : ''}`,
+      'Mail openen', () => {
+        location.href = `mailto:?subject=${encodeURIComponent(onderwerp)}&body=${encodeURIComponent(mailTekst)}`;
+      });
+  }
 }
 
 function backupHerinnering() {
@@ -853,7 +895,7 @@ function toonInstellingen() {
   view.innerHTML = `
     <section class="kaart">
       <h3 style="margin:0 0 4px">Back-up</h3>
-      <p class="zacht klein" style="margin:0 0 14px">Alle gegevens staan enkel op dit toestel. Stuur elke week een back-up naar je eigen e-mailadres: de app downloadt 2 bestanden en opent je mail, jij voegt ze toe als bijlage. Na ${BACKUP_DAGEN} dagen krijg je een herinnering op het dashboard.
+      <p class="zacht klein" style="margin:0 0 14px">Alle gegevens staan enkel op dit toestel. Stuur elke week een back-up naar je eigen e-mailadres: tik op Back-up versturen, dan Versturen, en kies Gmail of Outlook. Na ${BACKUP_DAGEN} dagen krijg je een herinnering op het dashboard.
         ${laatste ? `<br>Laatste back-up: ${new Date(laatste).toLocaleString('nl-BE')}` : '<br><b style="color:var(--gevaar)">Nog geen back-up gemaakt.</b>'}</p>
       <button class="knop primair vol" id="bk-mail">Back-up versturen (mail)</button>
       <button class="knop vol" id="bk-exp" style="margin-top:10px">Enkel downloaden (.json)</button>
@@ -883,17 +925,7 @@ function toonInstellingen() {
       <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
       <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
     </section>
-    <section class="kaart">
-      <h3 style="margin:0 0 4px">Delen testen</h3>
-      <p class="zacht klein" style="margin:0 0 12px">Tijdelijke test om uit te zoeken of je toestel bijlagen kan delen. Tik de knoppen één voor één aan; annuleer gerust in het menu dat opent.</p>
-      <div class="knoppen" style="flex-direction:column">
-        <button class="knop" data-test="tekst">1. Tekst delen</button>
-        <button class="knop" data-test="een">2. Eén bestand (.txt)</button>
-        <button class="knop" data-test="twee">3. Back-up (.txt + .csv)</button>
-      </div>
-      <pre id="test-uit" class="klein" style="white-space:pre-wrap;word-break:break-word;background:#f5f5f5;border-radius:10px;padding:10px;margin:12px 0 0;font-size:12px"></pre>
-    </section>
-    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.9</p>
+    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.10</p>
   `;
   $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
   $('#bk-exp').onclick = () => {
@@ -916,27 +948,6 @@ function toonInstellingen() {
   $('#slot-min').onchange = e => { const sl = slotLaden(); sl.minuten = +e.target.value; slotBewaren(sl); toast('Opgeslagen'); };
   $('#ww-wijzig').onclick = toonWachtwoordWijzigen;
   $('#nu-slot').onclick = vergrendelen;
-  // --- Delen testen: bestanden vooraf klaarzetten, zodat de tik meteen share() aanroept ---
-  const uit = $('#test-uit');
-  const log = t => { uit.textContent += t + '\n'; };
-  const testTxt = () => new File(['Test Tijdregistratie ' + nu()], 'test-tijdregistratie.txt', { type: 'text/plain' });
-  const testCsv = () => new File(['Datum;Klant\n12/12/2026;Test'], 'test-uren.csv', { type: 'text/csv' });
-  const testData = {
-    tekst: { title: 'Test Tijdregistratie', text: 'Dit is een test van Tijdregistratie.' },
-    een: { files: [testTxt()] },
-    twee: { files: [testTxt(), testCsv()], title: 'Test back-up', text: 'Test back-up Tijdregistratie' },
-  };
-  log(`share: ${typeof navigator.share} · canShare: ${typeof navigator.canShare} · beveiligd: ${window.isSecureContext} · ${matchMedia('(display-mode: standalone)').matches ? 'geïnstalleerd' : 'browser'}`);
-  log((navigator.userAgent.match(/(Android [\d.]+|Chrome\/[\d.]+)/g) || []).join(' · '));
-  $$('[data-test]').forEach(knop => knop.onclick = () => {
-    const naam = knop.dataset.test, data = testData[naam];
-    let kan = '?';
-    try { kan = navigator.canShare ? navigator.canShare(data) : 'n.v.t.'; } catch (e) { kan = 'fout ' + e.name; }
-    if (!navigator.share) { log(`${naam}: navigator.share ontbreekt`); return; }
-    navigator.share(data)
-      .then(() => log(`${naam}: ✔ gelukt (canShare=${kan})`))
-      .catch(e => log(`${naam}: ✖ ${e.name}: ${e.message} (canShare=${kan})`));
-  });
   $('#wis').onclick = () => {
     if (!confirm('ALLE klanten en registraties wissen? Dit kan niet ongedaan gemaakt worden.')) return;
     if (prompt('Typ WISSEN om te bevestigen') !== 'WISSEN') return;
