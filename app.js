@@ -1,0 +1,1161 @@
+'use strict';
+/* =====================================================================
+   Tijdregistratie – v0.7
+   Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
+   (localStorage). In de Android-versie vervangen we enkel de laag
+   "Opslag" door SQLite/Preferences; de rest blijft gelijk.
+   ===================================================================== */
+
+/* ---------------- Opslag ---------------- */
+const SLEUTEL = 'tijdregistratie.v1';
+
+const STATUSSEN = ['niet_gefactureerd', 'gefactureerd', 'betaald'];
+const STATUS_LABEL = { niet_gefactureerd: 'Niet gefactureerd', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
+const STATUS_KORT = { niet_gefactureerd: 'Te factureren', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
+
+function legeDb() { return { versie: 1, klanten: [], registraties: [], instellingen: {} }; }
+
+const Opslag = {
+  laad() {
+    try {
+      const ruw = localStorage.getItem(SLEUTEL);
+      if (ruw) return Object.assign(legeDb(), JSON.parse(ruw));
+    } catch (e) { console.error('Laden mislukt', e); }
+    return legeDb();
+  },
+  bewaar(data) { localStorage.setItem(SLEUTEL, JSON.stringify(data)); },
+};
+
+let db = Opslag.laad();
+function bewaar() {
+  try { Opslag.bewaar(db); }
+  catch (e) { toast('Opslaan mislukt: ' + e.message); }
+}
+
+/* ---------------- Hulpfuncties ---------------- */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const pad = n => String(n).padStart(2, '0');
+const nieuwId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const nu = () => new Date().toISOString();
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function minNaarTijd(m) { return pad(Math.floor(m / 60)) + ':' + pad(m % 60); }
+function fmtUren(m) { const t = m < 0 ? '-' : ''; m = Math.abs(m); return t + Math.floor(m / 60) + ':' + pad(m % 60); }
+function fmtDec(m) { return (m / 60).toLocaleString('nl-BE', { maximumFractionDigits: 2 }) + ' u'; }
+function isoDatum(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+const vandaag = () => isoDatum(new Date());
+function fmtDatum(iso, lang = false) {
+  if (!iso) return '';
+  const d = new Date(iso + 'T00:00:00');
+  return lang
+    ? d.toLocaleDateString('nl-BE', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+    : d.toLocaleDateString('nl-BE', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+const netto = r => r.einde - r.start - r.pauze;
+const klantVan = id => db.klanten.find(k => k.id === id);
+const klantNaam = id => klantVan(id)?.naam ?? '(onbekende klant)';
+const actieveKlanten = () => db.klanten.filter(k => k.actief).sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
+
+function toast(tekst) {
+  const t = $('#toast');
+  t.textContent = tekst;
+  t.classList.add('zicht');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('zicht'), 2400);
+}
+
+function download(naam, inhoud, type) {
+  const blob = new Blob([inhoud], { type });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = naam;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+
+/* ---------------- Btw-nummer ---------------- */
+// Bewaard zonder spaties/punten, bv. BE0123456789. Belgische nummers worden
+// gecontroleerd met de officiële modulo-97-controle; andere EU-landen enkel op vorm.
+function normBtw(v) {
+  let s = String(v || '').toUpperCase().replace(/[\s.\-]/g, '');
+  if (/^\d{9,10}$/.test(s)) s = 'BE' + s;           // enkel cijfers ingegeven: Belgisch
+  if (/^BE\d{9}$/.test(s)) s = 'BE0' + s.slice(2);  // oud formaat met 9 cijfers
+  return s;
+}
+function controleerBtw(s) {
+  if (!s) return '';
+  if (s.startsWith('BE')) {
+    if (!/^BE[01]\d{9}$/.test(s)) return 'Een Belgisch btw-nummer heeft 10 cijfers en begint met 0 of 1 (bv. BE 0123.456.789).';
+    const n = s.slice(2);
+    if (97 - (parseInt(n.slice(0, 8), 10) % 97) !== parseInt(n.slice(8), 10)) return 'Dit Belgisch btw-nummer klopt niet (controlegetal fout). Kijk het even na.';
+    return '';
+  }
+  if (!/^[A-Z]{2}[0-9A-Z]{2,13}$/.test(s)) return 'Het btw-nummer lijkt niet correct. Begin met de landcode, bv. BE of NL.';
+  return '';
+}
+function fmtBtw(s) {
+  return /^BE\d{10}$/.test(s || '') ? `BE ${s.slice(2, 6)}.${s.slice(6, 9)}.${s.slice(9)}` : (s || '');
+}
+
+/* ---------------- Periodes & berekeningen ---------------- */
+const PERIODES = [
+  ['week', 'Deze week'], ['maand', 'Deze maand'], ['vorige_maand', 'Vorige maand'],
+  ['jaar', 'Dit jaar'], ['alles', 'Alles'], ['aangepast', 'Aangepast'],
+];
+
+function periodeBereik(f) {
+  const n = new Date(), y = n.getFullYear(), m = n.getMonth();
+  switch (f.periode) {
+    case 'week': {
+      const ma = new Date(y, m, n.getDate() - ((n.getDay() + 6) % 7));
+      const zo = new Date(ma.getFullYear(), ma.getMonth(), ma.getDate() + 6);
+      return [isoDatum(ma), isoDatum(zo)];
+    }
+    case 'maand': return [isoDatum(new Date(y, m, 1)), isoDatum(new Date(y, m + 1, 0))];
+    case 'vorige_maand': return [isoDatum(new Date(y, m - 1, 1)), isoDatum(new Date(y, m, 0))];
+    case 'jaar': return [y + '-01-01', y + '-12-31'];
+    case 'aangepast': return [f.van || '0000-01-01', f.tot || '9999-12-31'];
+    default: return ['0000-01-01', '9999-12-31'];
+  }
+}
+
+const sorteerRegs = (a, b) => b.datum.localeCompare(a.datum) || b.start - a.start;
+
+function filterRegs(f) {
+  const [van, tot] = periodeBereik(f);
+  return db.registraties.filter(r =>
+    r.datum >= van && r.datum <= tot &&
+    (!f.klant || r.klantId === f.klant) &&
+    (!f.offerte || (f.offerte === 'binnen') === r.binnenOfferte) &&
+    (!f.status || r.status === f.status)
+  ).sort(sorteerRegs);
+}
+
+function totalen(regs) {
+  const t = { totaal: 0, binnen: 0, buiten: 0, niet_gefactureerd: 0, gefactureerd: 0, betaald: 0, aantal: regs.length };
+  for (const r of regs) {
+    const n = netto(r);
+    t.totaal += n;
+    t[r.binnenOfferte ? 'binnen' : 'buiten'] += n;
+    t[r.status] += n;
+  }
+  return t;
+}
+
+function overlappingen(reg) {
+  return db.registraties.filter(r =>
+    r.id !== reg.id && r.datum === reg.datum && r.start < reg.einde && reg.start < r.einde);
+}
+
+/* ---------------- Gedeelde UI-stukken ---------------- */
+const ui = {
+  dash: { periode: 'maand' },
+  uren: { periode: 'maand', klant: '', offerte: '', status: '', van: '', tot: '' },
+  fact: { status: 'niet_gefactureerd', klant: '', selectie: new Set() },
+  klanten: { zoek: '', inactief: false },
+};
+
+function labels(r) {
+  return `<span class="label ${r.binnenOfferte ? 'binnen' : 'buiten'}">${r.binnenOfferte ? 'Offerte' : 'Buiten offerte'}</span>
+          <span class="label st-${r.status}">${STATUS_LABEL[r.status]}</span>`;
+}
+
+function regItem(r, { metKlant = true, metDatum = false, checkbox = false } = {}) {
+  const tijd = `${minNaarTijd(r.start)}–${minNaarTijd(r.einde)}${r.pauze ? ' · pauze ' + fmtUren(r.pauze) : ''}`;
+  const titel = metKlant ? esc(klantNaam(r.klantId)) : esc(tijd);
+  const sub = [metDatum ? fmtDatum(r.datum) : '', metKlant ? tijd : '', r.omschrijving || r.opmerkingen || '']
+    .filter(Boolean).map(esc).join(' · ');
+  return `
+    <div class="item" data-reg="${r.id}">
+      ${checkbox ? `<input type="checkbox" data-sel="${r.id}" ${ui.fact.selectie.has(r.id) ? 'checked' : ''} aria-label="Selecteer">` : ''}
+      <div class="item-hoofd">
+        <div class="item-titel">${titel}</div>
+        <div class="item-sub">${sub || '&nbsp;'}</div>
+        <div class="labels">${labels(r)}</div>
+      </div>
+      <div class="item-rechts">
+        <span class="uren">${fmtUren(netto(r))}</span>
+      </div>
+    </div>`;
+}
+
+function regLijstPerDag(regs, opties) {
+  if (!regs.length) return '';
+  let html = '', dag = null, groep = [];
+  const sluit = () => {
+    if (!groep.length) return;
+    const som = groep.reduce((s, r) => s + netto(r), 0);
+    html += `<div class="datum-kop"><span>${fmtDatum(dag, true)}</span><span>${fmtUren(som)}</span></div>
+             <div class="lijst">${groep.map(r => regItem(r, opties)).join('')}</div>`;
+  };
+  for (const r of regs) {
+    if (r.datum !== dag) { sluit(); dag = r.datum; groep = []; }
+    groep.push(r);
+  }
+  sluit();
+  return html;
+}
+
+function balk(binnen, buiten) {
+  const tot = binnen + buiten;
+  if (!tot) return '';
+  return `<i class="binnen" style="width:${(binnen / tot) * 100}%"></i><i class="buiten" style="width:${(buiten / tot) * 100}%"></i>`;
+}
+
+function totaalBlok(t, titel = 'Totaal gepresteerd', klantId = '') {
+  return `
+    <section class="kaart totaal">
+      <div class="stat-l">${titel}</div>
+      <div class="groot">${fmtDec(t.totaal)}<small>${fmtUren(t.totaal)}</small></div>
+      <div class="balk">${balk(t.binnen, t.buiten)}</div>
+      <div class="legende">
+        <span><i class="dot binnen"></i>Binnen offerte<b>${fmtDec(t.binnen)}</b></span>
+        <span><i class="dot buiten"></i>Buiten offerte<b>${fmtDec(t.buiten)}</b></span>
+      </div>
+    </section>
+    <div class="stats3">
+      ${STATUSSEN.map(s => `
+        <a class="stat st-${s}" href="#/facturatie" data-naar-status="${s}" data-klant="${klantId}">
+          <div class="stat-l">${STATUS_KORT[s]}</div>
+          <div class="stat-v">${fmtDec(t[s])}</div>
+        </a>`).join('')}
+    </div>`;
+}
+
+function bindRegKliks(el) {
+  el.onclick = e => {
+    if (e.target.closest('input')) return;
+    const it = e.target.closest('[data-reg]');
+    if (it) navigeer('#/registratie/' + it.dataset.reg);
+    const st = e.target.closest('[data-naar-status]');
+    if (st) { ui.fact.status = st.dataset.naarStatus; ui.fact.klant = st.dataset.klant || ''; ui.fact.selectie.clear(); }
+  };
+}
+
+function periodeChips(huidig) {
+  return `<div class="chips">${PERIODES.filter(p => p[0] !== 'aangepast')
+    .map(([k, l]) => `<button class="chip ${k === huidig ? 'aan' : ''}" data-periode="${k}">${l}</button>`).join('')}</div>`;
+}
+
+/* ---------------- Navigatie ---------------- */
+const view = $('#view');
+const stapel = [];
+let fabDoel = '#/registratie/nieuw';
+
+function navigeer(h) { location.hash = h; }
+function terug(reserve = '#/dashboard') {
+  if (stapel.length > 1) history.back();
+  else { stapel.pop(); location.replace(reserve); }
+}
+
+function kader({ titel, tab = '', terugKnop = false, fab = false, fabKlant = '' }) {
+  $('#title').textContent = titel;
+  document.title = titel + ' – Tijdregistratie';
+  $('#back').hidden = !terugKnop;
+  $('#logo').hidden = terugKnop;
+  $('#fab').hidden = !fab;
+  fabDoel = '#/registratie/nieuw' + (fabKlant ? '/' + fabKlant : '');
+  $$('.tabbar a').forEach(a => a.classList.toggle('actief', a.dataset.tab === tab));
+  view.onclick = null;
+  view.onchange = null;
+}
+
+function route() {
+  if (!ontgrendeld) return;
+  const h = location.hash || '#/dashboard';
+  if (stapel.length > 1 && stapel[stapel.length - 2] === h) stapel.pop();
+  else if (stapel[stapel.length - 1] !== h) stapel.push(h);
+
+  const [pagina, a, b] = h.replace(/^#\/?/, '').split('/');
+  const routes = {
+    dashboard: toonDashboard,
+    klanten: toonKlanten,
+    klant: () => toonKlant(a),
+    'klant-bewerken': () => toonKlantForm(a === 'nieuw' ? null : a),
+    uren: toonUren,
+    registratie: () => toonRegForm(a === 'nieuw' ? null : a, b),
+    facturatie: toonFacturatie,
+    instellingen: toonInstellingen,
+  };
+  sluitModal();
+  (routes[pagina] || toonDashboard)();
+  window.scrollTo(0, 0);
+}
+
+/* ---------------- Dashboard ---------------- */
+function toonDashboard() {
+  kader({ titel: 'Dashboard', tab: 'dashboard', fab: true });
+  const regs = filterRegs(ui.dash);
+  const t = totalen(regs);
+
+  const perKlant = {};
+  for (const r of regs) (perKlant[r.klantId] ||= []).push(r);
+  const klantRijen = Object.entries(perKlant)
+    .map(([id, rs]) => ({ id, t: totalen(rs) }))
+    .sort((a, b) => b.t.totaal - a.t.totaal);
+
+  if (!db.klanten.length) {
+    view.innerHTML = `
+      <div class="kaart leeg">
+        <h2 style="margin:0 0 6px;color:var(--tekst)">Welkom</h2>
+        Begin met het aanmaken van je eerste klant.<br>
+        <a class="knop primair" href="#/klant-bewerken/nieuw">Klant toevoegen</a><br>
+        <button class="knop" id="demo" style="margin-top:10px">Of laad voorbeeldgegevens</button>
+      </div>`;
+    $('#demo').onclick = () => { laadDemo(); toonDashboard(); };
+    return;
+  }
+
+  view.innerHTML = `
+    ${backupHerinnering()}
+    ${periodeChips(ui.dash.periode)}
+    ${totaalBlok(t)}
+    <div class="sectie-titel"><span>Per klant</span></div>
+    ${klantRijen.length ? `<div class="lijst">${klantRijen.map(k => `
+      <a class="item" href="#/klant/${k.id}">
+        <div class="item-hoofd">
+          <div class="item-titel">${esc(klantNaam(k.id))}</div>
+          <div class="item-sub">Buiten offerte ${fmtUren(k.t.buiten)} · te factureren ${fmtUren(k.t.niet_gefactureerd)}</div>
+        </div>
+        <div class="item-rechts"><span class="uren">${fmtUren(k.t.totaal)}</span></div>
+      </a>`).join('')}</div>`
+      : `<div class="kaart leeg">Geen registraties in deze periode.</div>`}
+    <div class="sectie-titel"><span>Laatste registraties</span><a href="#/uren">Alles bekijken</a></div>
+    ${db.registraties.length
+      ? `<div class="lijst">${[...db.registraties].sort(sorteerRegs).slice(0, 5).map(r => regItem(r, { metDatum: true })).join('')}</div>`
+      : `<div class="kaart leeg">Nog geen uren geregistreerd.</div>`}
+  `;
+  $$('[data-periode]').forEach(b => b.onclick = () => { ui.dash.periode = b.dataset.periode; toonDashboard(); });
+  if ($('#bk-nu')) $('#bk-nu').onclick = async () => { if (await verstuurBackup()) toonDashboard(); };
+  bindRegKliks(view);
+}
+
+/* ---------------- Klanten ---------------- */
+function toonKlanten() {
+  kader({ titel: 'Klanten', tab: 'klanten' });
+  const f = ui.klanten;
+  const z = f.zoek.trim().toLowerCase();
+  const lijst = db.klanten
+    .filter(k => (f.inactief || k.actief) && (!z || [k.naam, k.contactpersoon, k.email, k.btw].some(v => (v || '').toLowerCase().includes(z))))
+    .sort((a, b) => (b.actief - a.actief) || a.naam.localeCompare(b.naam, 'nl'));
+
+  view.innerHTML = `
+    <input class="zoek" type="search" placeholder="Zoek klant…" value="${esc(f.zoek)}" id="zoek">
+    <label class="schakel"><input type="checkbox" id="inactief" ${f.inactief ? 'checked' : ''}> Toon ook inactieve klanten</label>
+    <div id="klantlijst">
+    ${lijst.length ? `<div class="lijst">${lijst.map(k => {
+      const t = totalen(db.registraties.filter(r => r.klantId === k.id));
+      return `
+        <a class="item" href="#/klant/${k.id}">
+          <div class="item-hoofd">
+            <div class="item-titel">${esc(k.naam)}</div>
+            <div class="item-sub">${esc(k.contactpersoon || k.email || k.telefoon || '')}&nbsp;</div>
+          </div>
+          <div class="item-rechts">
+            ${k.actief ? '' : '<span class="label inactief">Inactief</span>'}
+            ${t.niet_gefactureerd ? `<span class="label st-niet_gefactureerd">${fmtUren(t.niet_gefactureerd)} te factureren</span>` : ''}
+          </div>
+        </a>`;
+    }).join('')}</div>` : `<div class="kaart leeg">Geen klanten gevonden.</div>`}
+    </div>
+    <a class="knop primair vol" href="#/klant-bewerken/nieuw">+ Nieuwe klant</a>
+  `;
+  const zoek = $('#zoek');
+  zoek.oninput = () => {
+    f.zoek = zoek.value;
+    const pos = zoek.selectionStart;
+    toonKlanten();
+    const n = $('#zoek'); n.focus(); n.setSelectionRange(pos, pos);
+  };
+  $('#inactief').onchange = e => { f.inactief = e.target.checked; toonKlanten(); };
+}
+
+function toonKlant(id) {
+  const k = klantVan(id);
+  if (!k) { view.innerHTML = '<div class="kaart leeg">Klant niet gevonden.</div>'; return; }
+  kader({ titel: k.naam, tab: 'klanten', terugKnop: true, fab: k.actief, fabKlant: k.id });
+  const regs = db.registraties.filter(r => r.klantId === id).sort(sorteerRegs);
+  const t = totalen(regs);
+
+  view.innerHTML = `
+    <section class="kaart klant-kop">
+      <h2>${esc(k.naam)} ${k.actief ? '' : '<span class="label inactief">Inactief</span>'}</h2>
+      <div class="contact">
+        ${k.btw ? `<span>🧾 ${esc(fmtBtw(k.btw))}</span>` : ''}
+        ${k.contactpersoon ? `<span>👤 ${esc(k.contactpersoon)}</span>` : ''}
+        ${k.email ? `<a href="mailto:${esc(k.email)}">✉️ ${esc(k.email)}</a>` : ''}
+        ${k.telefoon ? `<a href="tel:${esc(k.telefoon.replace(/\s/g, ''))}">📞 ${esc(k.telefoon)}</a>` : ''}
+      </div>
+      ${k.opmerkingen ? `<div class="opm">${esc(k.opmerkingen)}</div>` : ''}
+      <div class="knoppen" style="margin-top:14px">
+        <a class="knop" href="#/klant-bewerken/${k.id}">Bewerken</a>
+        <button class="knop" id="actief">${k.actief ? 'Inactief zetten' : 'Activeren'}</button>
+      </div>
+    </section>
+    ${totaalBlok(t, 'Totaal gepresteerd (alle periodes)', k.id)}
+    <div class="sectie-titel"><span>Registraties (${regs.length})</span></div>
+    ${regs.length ? regLijstPerDag(regs, { metKlant: false }) : `<div class="kaart leeg">Nog geen uren voor deze klant.</div>`}
+  `;
+  $('#actief').onclick = () => {
+    k.actief = !k.actief; k.gewijzigdOp = nu(); bewaar();
+    toast(k.actief ? 'Klant geactiveerd' : 'Klant op inactief gezet');
+    toonKlant(id);
+  };
+  bindRegKliks(view);
+}
+
+function toonKlantForm(id) {
+  const bestaand = id ? klantVan(id) : null;
+  const k = bestaand || { naam: '', btw: '', contactpersoon: '', email: '', telefoon: '', opmerkingen: '', actief: true };
+  kader({ titel: bestaand ? 'Klant bewerken' : 'Nieuwe klant', tab: 'klanten', terugKnop: true });
+
+  view.innerHTML = `
+    <form class="form kaart" id="kf" novalidate>
+      <label><span class="verplicht">Klantnaam</span><input name="naam" value="${esc(k.naam)}" autocomplete="organization"></label>
+      <label>Btw-nummer<input name="btw" value="${esc(fmtBtw(k.btw || ''))}" placeholder="BE 0123.456.789" autocapitalize="characters" autocomplete="off"></label>
+      <label>Contactpersoon<input name="contactpersoon" value="${esc(k.contactpersoon)}" autocomplete="name"></label>
+      <label>E-mailadres<input name="email" type="email" value="${esc(k.email)}" inputmode="email" autocomplete="email"></label>
+      <label>Telefoonnummer<input name="telefoon" type="tel" value="${esc(k.telefoon)}" autocomplete="tel"></label>
+      <label>Algemene opmerkingen<textarea name="opmerkingen">${esc(k.opmerkingen)}</textarea></label>
+      ${bestaand ? `<label class="schakel" style="color:var(--tekst)"><input type="checkbox" name="actief" ${k.actief ? 'checked' : ''} style="width:22px;min-height:0;margin:0"> Actieve klant</label>` : ''}
+      <div class="melding fout" id="fout" hidden></div>
+      <button class="knop primair vol">Opslaan</button>
+    </form>`;
+
+  $('#kf').onsubmit = e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const g = Object.fromEntries([...fd.entries()].map(([a, v]) => [a, String(v).trim()]));
+    const fout = $('#fout');
+    if (!g.naam) { fout.textContent = 'Vul een klantnaam in.'; fout.hidden = false; return; }
+    if (g.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(g.email)) { fout.textContent = 'Het e-mailadres lijkt niet correct.'; fout.hidden = false; return; }
+    g.btw = normBtw(g.btw);
+    const btwFout = controleerBtw(g.btw);
+    if (btwFout) { fout.textContent = btwFout; fout.hidden = false; return; }
+    if (g.btw && db.klanten.some(x => x.id !== id && x.btw === g.btw)) {
+      if (!confirm('Er bestaat al een klant met dit btw-nummer. Toch opslaan?')) return;
+    }
+    if (db.klanten.some(x => x.id !== id && x.naam.toLowerCase() === g.naam.toLowerCase())) {
+      if (!confirm('Er bestaat al een klant met deze naam. Toch opslaan?')) return;
+    }
+    let doel;
+    if (bestaand) {
+      Object.assign(bestaand, { naam: g.naam, btw: g.btw, contactpersoon: g.contactpersoon, email: g.email, telefoon: g.telefoon, opmerkingen: g.opmerkingen, actief: fd.has('actief'), gewijzigdOp: nu() });
+      doel = bestaand.id;
+    } else {
+      doel = nieuwId();
+      db.klanten.push({ id: doel, naam: g.naam, btw: g.btw, contactpersoon: g.contactpersoon, email: g.email, telefoon: g.telefoon, opmerkingen: g.opmerkingen, actief: true, aangemaaktOp: nu(), gewijzigdOp: nu() });
+    }
+    bewaar();
+    toast('Klant opgeslagen');
+    stapel.pop();
+    location.replace('#/klant/' + doel);
+  };
+}
+
+/* ---------------- Uren ---------------- */
+function toonUren() {
+  kader({ titel: 'Urenregistratie', tab: 'uren', fab: true });
+  const f = ui.uren;
+  const regs = filterRegs(f);
+  const t = totalen(regs);
+  const klantOpties = [...db.klanten].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'))
+    .map(k => `<option value="${k.id}" ${f.klant === k.id ? 'selected' : ''}>${esc(k.naam)}${k.actief ? '' : ' (inactief)'}</option>`).join('');
+
+  view.innerHTML = `
+    <div class="filters">
+      <select id="f-klant"><option value="">Alle klanten</option>${klantOpties}</select>
+      <select id="f-periode">${PERIODES.map(([k, l]) => `<option value="${k}" ${f.periode === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      ${f.periode === 'aangepast' ? `
+        <input type="date" id="f-van" value="${f.van}" aria-label="Van">
+        <input type="date" id="f-tot" value="${f.tot}" aria-label="Tot">` : ''}
+      <select id="f-offerte">
+        <option value="">Binnen + buiten offerte</option>
+        <option value="binnen" ${f.offerte === 'binnen' ? 'selected' : ''}>Binnen offerte</option>
+        <option value="buiten" ${f.offerte === 'buiten' ? 'selected' : ''}>Buiten offerte</option>
+      </select>
+      <select id="f-status"><option value="">Alle statussen</option>
+        ${STATUSSEN.map(s => `<option value="${s}" ${f.status === s ? 'selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}
+      </select>
+    </div>
+    <div class="samenvatting">
+      <span>${t.aantal} registratie${t.aantal === 1 ? '' : 's'}</span>
+      <span>Totaal <b>${fmtUren(t.totaal)}</b> (${fmtDec(t.totaal)})</span>
+      <span>Buiten offerte <b>${fmtUren(t.buiten)}</b></span>
+    </div>
+    ${regs.length ? regLijstPerDag(regs) : `<div class="kaart leeg" style="margin-top:12px">Geen registraties voor deze filters.</div>`}
+    ${regs.length ? `<button class="knop vol" id="csv" style="margin-top:4px">Exporteer deze lijst (CSV voor Excel)</button>` : ''}
+  `;
+  const zet = (sel, sleutel) => { const el = $(sel); if (el) el.onchange = () => { f[sleutel] = el.value; toonUren(); }; };
+  zet('#f-klant', 'klant'); zet('#f-periode', 'periode'); zet('#f-offerte', 'offerte');
+  zet('#f-status', 'status'); zet('#f-van', 'van'); zet('#f-tot', 'tot');
+  if ($('#csv')) $('#csv').onclick = () => exporteerCsv(regs, 'uren-selectie');
+  bindRegKliks(view);
+}
+
+function tijdOpties(van, tot, gekozen, fmt = minNaarTijd) {
+  let s = '';
+  for (let m = van; m <= tot; m += 15) s += `<option value="${m}" ${m === gekozen ? 'selected' : ''}>${fmt(m)}</option>`;
+  if (gekozen != null && (gekozen % 15 || gekozen < van || gekozen > tot)) s = `<option value="${gekozen}" selected>${fmt(gekozen)}</option>` + s;
+  return s;
+}
+
+function toonRegForm(id, presetKlant) {
+  const bestaand = id ? db.registraties.find(r => r.id === id) : null;
+  if (id && !bestaand) { view.innerHTML = '<div class="kaart leeg">Registratie niet gevonden.</div>'; return; }
+  const inst = db.instellingen;
+  const standaardKlant = presetKlant || (klantVan(inst.laatsteKlant)?.actief ? inst.laatsteKlant : '');
+  const r = bestaand ? { ...bestaand } : {
+    klantId: standaardKlant, datum: vandaag(),
+    start: inst.laatsteStart ?? 480, einde: inst.laatsteEinde ?? 1020, pauze: 30,
+    binnenOfferte: null, omschrijving: '', opmerkingen: '', status: 'niet_gefactureerd',
+    factuurnummer: '', factuurdatum: '', betaaldatum: '',
+  };
+  kader({ titel: bestaand ? 'Registratie bewerken' : 'Nieuwe registratie', tab: 'uren', terugKnop: true });
+
+  const klanten = actieveKlanten();
+  if (r.klantId && !klanten.some(k => k.id === r.klantId) && klantVan(r.klantId)) klanten.unshift(klantVan(r.klantId));
+  if (!klanten.length) {
+    view.innerHTML = `<div class="kaart leeg">Maak eerst een klant aan voor je uren kan registreren.<br>
+      <a class="knop primair" href="#/klant-bewerken/nieuw">Klant toevoegen</a></div>`;
+    return;
+  }
+
+  let vergrendeld = !!bestaand && bestaand.status !== 'niet_gefactureerd';
+
+  view.innerHTML = `
+    <form class="form kaart" id="rf" novalidate>
+      <div class="melding info" id="slot" ${vergrendeld ? '' : 'hidden'}>
+        <span>Al ${STATUS_LABEL[r.status].toLowerCase()}: klant, datum en uren zijn vergrendeld.</span>
+        <button type="button" id="ontgrendel">Ontgrendelen</button>
+      </div>
+      <label><span class="verplicht">Klant</span>
+        <select name="klantId" data-slot>
+          <option value="">Kies een klant…</option>
+          ${klanten.map(k => `<option value="${k.id}" ${k.id === r.klantId ? 'selected' : ''}>${esc(k.naam)}${k.actief ? '' : ' (inactief)'}</option>`).join('')}
+        </select>
+      </label>
+      <label><span class="verplicht">Datum</span><input type="date" name="datum" value="${r.datum}" data-slot></label>
+      <div class="rij3">
+        <label>Startuur<select name="start" data-slot>${tijdOpties(0, 1425, r.start)}</select></label>
+        <label>Einduur<select name="einde" data-slot>${tijdOpties(15, 1440, r.einde)}</select></label>
+        <label>Pauze<select name="pauze" data-slot>${tijdOpties(0, 240, r.pauze, fmtUren)}</select></label>
+      </div>
+      <div class="netto-box" id="netto"></div>
+
+      <div class="veld"><span class="verplicht">Binnen offerte?</span>
+        <div class="seg">
+          <label><input type="radio" name="offerte" value="ja" ${r.binnenOfferte === true ? 'checked' : ''} data-slot><span class="ja">Ja</span></label>
+          <label><input type="radio" name="offerte" value="nee" ${r.binnenOfferte === false ? 'checked' : ''} data-slot><span class="nee">Nee, buiten offerte</span></label>
+        </div>
+      </div>
+      <label id="omschr-veld" hidden><span class="verplicht">Omschrijving werkzaamheden buiten offerte</span>
+        <textarea name="omschrijving" placeholder="Welke bijkomende prestaties werden geleverd?">${esc(r.omschrijving)}</textarea>
+      </label>
+      <label>Opmerkingen<textarea name="opmerkingen" placeholder="Optioneel">${esc(r.opmerkingen)}</textarea></label>
+
+      <div class="veld">Facturatiestatus
+        <div class="seg">
+          ${STATUSSEN.map(s => `<label><input type="radio" name="status" value="${s}" ${r.status === s ? 'checked' : ''}><span>${STATUS_KORT[s]}</span></label>`).join('')}
+        </div>
+      </div>
+      <div id="factuur-velden" hidden>
+        <div class="rij2">
+          <label>Factuurnummer<input name="factuurnummer" value="${esc(r.factuurnummer)}"></label>
+          <label>Factuurdatum<input type="date" name="factuurdatum" value="${r.factuurdatum || ''}"></label>
+        </div>
+        <label id="betaal-veld">Betaaldatum<input type="date" name="betaaldatum" value="${r.betaaldatum || ''}"></label>
+      </div>
+
+      <div class="melding fout" id="fout" hidden></div>
+      <button class="knop primair vol">Opslaan</button>
+      ${bestaand ? `<button type="button" class="knop gevaar vol" id="verwijder" style="margin-top:10px">Registratie verwijderen</button>` : ''}
+    </form>`;
+
+  const form = $('#rf');
+  const getal = n => parseInt(form.elements[n].value, 10);
+
+  function zetSlot() {
+    $$('[data-slot]', form).forEach(el => el.disabled = vergrendeld);
+    $('#slot').hidden = !vergrendeld;
+  }
+  function bijwerken() {
+    const n = getal('einde') - getal('start') - getal('pauze');
+    const box = $('#netto');
+    if (getal('einde') <= getal('start')) { box.className = 'netto-box fout'; box.innerHTML = 'Het einduur moet na het startuur liggen.'; }
+    else if (n <= 0) { box.className = 'netto-box fout'; box.innerHTML = 'De pauze is langer dan de gewerkte tijd.'; }
+    else { box.className = 'netto-box'; box.innerHTML = `<span>Netto gepresteerd<br><span class="zacht klein">${fmtDec(n)}</span></span><b>${fmtUren(n)}</b>`; }
+    $('#omschr-veld').hidden = form.elements.offerte.value !== 'nee';
+    const st = form.elements.status.value;
+    $('#factuur-velden').hidden = st === 'niet_gefactureerd';
+    $('#betaal-veld').hidden = st !== 'betaald';
+  }
+  form.addEventListener('change', bijwerken);
+  form.addEventListener('input', bijwerken);
+  $('#ontgrendel').onclick = () => { vergrendeld = false; zetSlot(); };
+  zetSlot(); bijwerken();
+
+  form.onsubmit = e => {
+    e.preventDefault();
+    const el = form.elements;
+    const fout = $('#fout');
+    const toonFout = t => { fout.textContent = t; fout.hidden = false; fout.scrollIntoView({ block: 'center', behavior: 'smooth' }); };
+    const offerte = el.offerte.value;
+    const status = el.status.value;
+    const nieuw = {
+      ...(bestaand || {}),
+      klantId: el.klantId.value,
+      datum: el.datum.value,
+      start: getal('start'), einde: getal('einde'), pauze: getal('pauze'),
+      binnenOfferte: offerte === 'ja',
+      omschrijving: offerte === 'nee' ? el.omschrijving.value.trim() : '',
+      opmerkingen: el.opmerkingen.value.trim(),
+      status,
+      factuurnummer: status === 'niet_gefactureerd' ? '' : el.factuurnummer.value.trim(),
+      factuurdatum: status === 'niet_gefactureerd' ? '' : el.factuurdatum.value,
+      betaaldatum: status === 'betaald' ? el.betaaldatum.value : '',
+    };
+    if (!nieuw.klantId) return toonFout('Kies een klant.');
+    if (!nieuw.datum) return toonFout('Vul een datum in.');
+    if (nieuw.einde <= nieuw.start) return toonFout('Het einduur moet na het startuur liggen.');
+    if (netto(nieuw) <= 0) return toonFout('De pauze is langer dan de gewerkte tijd.');
+    if (!offerte) return toonFout('Geef aan of de uren binnen de offerte vallen.');
+    if (offerte === 'nee' && !nieuw.omschrijving) return toonFout('Omschrijf de werkzaamheden buiten offerte. Dit is de basis voor de facturatie.');
+
+    const overlap = overlappingen({ ...nieuw, id: bestaand?.id });
+    if (overlap.length) {
+      const o = overlap[0];
+      if (!confirm(`Deze registratie overlapt met ${klantNaam(o.klantId)} (${minNaarTijd(o.start)}–${minNaarTijd(o.einde)}) op dezelfde dag. Toch opslaan?`)) return;
+    }
+
+    nieuw.gewijzigdOp = nu();
+    if (bestaand) Object.assign(bestaand, nieuw);
+    else db.registraties.push({ ...nieuw, id: nieuwId(), aangemaaktOp: nu() });
+    if (!bestaand) Object.assign(db.instellingen, { laatsteKlant: nieuw.klantId, laatsteStart: nieuw.start, laatsteEinde: nieuw.einde });
+    bewaar();
+    toast(`Opgeslagen: ${fmtUren(netto(nieuw))} voor ${klantNaam(nieuw.klantId)}`);
+    terug(presetKlant ? '#/klant/' + presetKlant : '#/uren');
+  };
+
+  if (bestaand) $('#verwijder').onclick = () => {
+    if (!confirm('Deze registratie definitief verwijderen?')) return;
+    db.registraties = db.registraties.filter(x => x.id !== bestaand.id);
+    bewaar();
+    toast('Registratie verwijderd');
+    terug('#/uren');
+  };
+}
+
+/* ---------------- Facturatie ---------------- */
+function toonFacturatie() {
+  kader({ titel: 'Facturatie', tab: 'facturatie' });
+  const f = ui.fact;
+  const basis = db.registraties.filter(r => !f.klant || r.klantId === f.klant);
+  const regs = basis.filter(r => r.status === f.status).sort(sorteerRegs);
+  for (const id of [...f.selectie]) if (!regs.some(r => r.id === id)) f.selectie.delete(id);
+
+  const perKlant = {};
+  for (const r of regs) (perKlant[r.klantId] ||= []).push(r);
+  const groepen = Object.entries(perKlant).sort((a, b) => klantNaam(a[0]).localeCompare(klantNaam(b[0]), 'nl'));
+
+  view.innerHTML = `
+    <div class="seg" style="margin:0 0 10px">
+      ${STATUSSEN.map(s => {
+        const rs = basis.filter(r => r.status === s);
+        return `<label><input type="radio" name="fs" value="${s}" ${f.status === s ? 'checked' : ''}>
+          <span style="flex-direction:column;padding:6px 4px">${STATUS_KORT[s]}<small style="font-weight:500;opacity:.85">${fmtUren(rs.reduce((t, r) => t + netto(r), 0))}</small></span></label>`;
+      }).join('')}
+    </div>
+    <div class="filters" style="grid-template-columns:1fr">
+      <select id="f-klant"><option value="">Alle klanten</option>
+        ${[...db.klanten].sort((a, b) => a.naam.localeCompare(b.naam, 'nl')).map(k => `<option value="${k.id}" ${f.klant === k.id ? 'selected' : ''}>${esc(k.naam)}</option>`).join('')}
+      </select>
+    </div>
+    ${groepen.length ? groepen.map(([kid, rs]) => {
+      const alle = rs.every(r => f.selectie.has(r.id));
+      return `
+        <div class="groep">
+          <label class="groep-kop">
+            <input type="checkbox" data-groep="${kid}" ${alle ? 'checked' : ''} aria-label="Selecteer alles van ${esc(klantNaam(kid))}">
+            <span>${esc(klantNaam(kid))}</span>
+            <span class="uren">${fmtUren(rs.reduce((t, r) => t + netto(r), 0))}</span>
+          </label>
+          ${rs.map(r => regItem(r, { metKlant: false, metDatum: true, checkbox: true })).join('')}
+        </div>`;
+    }).join('') : `<div class="kaart leeg">Geen prestaties met status “${STATUS_LABEL[f.status]}”.</div>`}
+    <div id="actie"></div>
+  `;
+
+  $$('input[name=fs]').forEach(i => i.onchange = () => { f.status = i.value; f.selectie.clear(); toonFacturatie(); });
+  $('#f-klant').onchange = e => { f.klant = e.target.value; f.selectie.clear(); toonFacturatie(); };
+  view.onchange = e => {
+    const s = e.target.dataset.sel, g = e.target.dataset.groep;
+    if (s) { e.target.checked ? f.selectie.add(s) : f.selectie.delete(s); toonFacturatie(); }
+    if (g) { perKlant[g].forEach(r => e.target.checked ? f.selectie.add(r.id) : f.selectie.delete(r.id)); toonFacturatie(); }
+  };
+  bindRegKliks(view);
+  toonActiebalk(regs);
+}
+
+function toonActiebalk(regs) {
+  const f = ui.fact;
+  const sel = regs.filter(r => f.selectie.has(r.id));
+  const doos = $('#actie');
+  if (!sel.length) { doos.innerHTML = ''; return; }
+  const som = sel.reduce((t, r) => t + netto(r), 0);
+  const knoppen = {
+    niet_gefactureerd: `<button class="knop primair" data-actie="factureer">Markeer als gefactureerd</button>`,
+    gefactureerd: `<button class="knop" data-actie="terug-niet">Terug</button><button class="knop primair" data-actie="betaald">Markeer als betaald</button>`,
+    betaald: `<button class="knop" data-actie="terug-gef">Terug naar gefactureerd</button>`,
+  }[f.status];
+  doos.innerHTML = `
+    <div class="actiebalk"><div class="actiebalk-in">
+      <div class="teller">${sel.length} geselecteerd · ${fmtUren(som)} (${fmtDec(som)})</div>
+      <div class="knoppen">${knoppen}</div>
+    </div></div>`;
+
+  const pasToe = (wijzig, melding) => {
+    sel.forEach(r => { wijzig(r); r.gewijzigdOp = nu(); });
+    bewaar(); f.selectie.clear(); toast(melding); toonFacturatie();
+  };
+
+  $$('[data-actie]', doos).forEach(b => b.onclick = () => {
+    const a = b.dataset.actie;
+    if (a === 'factureer') {
+      openModal(`
+        <h3>Markeer als gefactureerd</h3>
+        <p>${sel.length} registratie${sel.length === 1 ? '' : 's'} · ${fmtUren(som)}</p>
+        <div class="form">
+          <label>Factuurnummer (optioneel)<input name="nr" autocomplete="off"></label>
+          <label>Factuurdatum<input type="date" name="dt" value="${vandaag()}"></label>
+        </div>`, 'Bevestigen', m => pasToe(r => {
+          r.status = 'gefactureerd'; r.factuurnummer = m.nr.value.trim(); r.factuurdatum = m.dt.value;
+        }, 'Gemarkeerd als gefactureerd'));
+    } else if (a === 'betaald') {
+      openModal(`
+        <h3>Markeer als betaald</h3>
+        <p>${sel.length} registratie${sel.length === 1 ? '' : 's'} · ${fmtUren(som)}</p>
+        <div class="form"><label>Betaaldatum<input type="date" name="dt" value="${vandaag()}"></label></div>`,
+        'Bevestigen', m => pasToe(r => { r.status = 'betaald'; r.betaaldatum = m.dt.value; }, 'Gemarkeerd als betaald'));
+    } else if (a === 'terug-niet') {
+      if (confirm('Terugzetten naar "Niet gefactureerd"? Factuurnummer en -datum worden gewist.'))
+        pasToe(r => { r.status = 'niet_gefactureerd'; r.factuurnummer = ''; r.factuurdatum = ''; }, 'Teruggezet');
+    } else if (a === 'terug-gef') {
+      if (confirm('Terugzetten naar "Gefactureerd"? De betaaldatum wordt gewist.'))
+        pasToe(r => { r.status = 'gefactureerd'; r.betaaldatum = ''; }, 'Teruggezet');
+    }
+  });
+}
+
+/* ---------------- Modal ---------------- */
+function openModal(inhoud, knopTekst, bijOk) {
+  const m = $('#modal');
+  m.innerHTML = `<form class="modal-in">${inhoud}
+    <div class="knoppen"><button type="button" class="knop" data-annuleer>Annuleren</button>
+    <button class="knop primair">${knopTekst}</button></div></form>`;
+  m.hidden = false;
+  const f = $('form', m);
+  f.onsubmit = async e => { e.preventDefault(); if (await bijOk(f.elements) !== false) sluitModal(); };
+  $('[data-annuleer]', m).onclick = sluitModal;
+  m.onclick = e => { if (e.target === m) sluitModal(); };
+}
+function sluitModal() { const m = $('#modal'); m.hidden = true; m.innerHTML = ''; }
+
+/* ---------------- Instellingen / back-up ---------------- */
+function csvVeld(v) {
+  const s = String(v ?? '');
+  return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function exporteerCsv(regs, naam) {
+  download(`${naam}-${vandaag()}.csv`, csvInhoud(regs), 'text/csv;charset=utf-8');
+  toast('CSV-bestand aangemaakt');
+}
+
+/* ---------------- Back-up versturen ---------------- */
+const BACKUP_DAGEN = 7;
+
+function dagenSindsBackup() {
+  const l = db.instellingen.laatsteBackup;
+  return l ? Math.floor((Date.now() - new Date(l)) / 86400000) : null;
+}
+function backupNodig() {
+  if (!db.registraties.length) return false;
+  const d = dagenSindsBackup();
+  return d === null || d >= BACKUP_DAGEN;
+}
+
+function csvInhoud(regs) {
+  const kop = ['Datum', 'Klant', 'Startuur', 'Einduur', 'Pauze', 'Netto (u:mm)', 'Netto (uren)', 'Binnen offerte',
+    'Omschrijving', 'Opmerkingen', 'Facturatiestatus', 'Factuurnummer', 'Factuurdatum', 'Betaaldatum'];
+  const rijen = [...regs].sort((a, b) => a.datum.localeCompare(b.datum) || a.start - b.start).map(r => [
+    fmtDatum(r.datum), klantNaam(r.klantId), minNaarTijd(r.start), minNaarTijd(r.einde), fmtUren(r.pauze),
+    fmtUren(netto(r)), (netto(r) / 60).toFixed(2).replace('.', ','), r.binnenOfferte ? 'Ja' : 'Nee',
+    r.omschrijving, r.opmerkingen, STATUS_LABEL[r.status], r.factuurnummer, fmtDatum(r.factuurdatum), fmtDatum(r.betaaldatum),
+  ]);
+  return '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n');
+}
+
+/* Stuurt de back-up via het deelmenu van het toestel (Gmail, Outlook, ...).
+   Twee bijlagen: .json om terug te zetten, .csv om te lezen in Excel.
+   Lukt delen niet (bv. op de pc), dan worden beide bestanden gedownload. */
+async function verstuurBackup() {
+  // Alles synchroon voorbereiden: het deelmenu mag maar openen kort na de tik
+  // van de gebruiker, dus vóór navigator.share() staat geen enkele "await".
+  const datum = vandaag();
+  const jsonTekst = JSON.stringify(db, null, 2);
+  const csvTekst = csvInhoud(db.registraties);
+  const naamJson = `tijdregistratie-backup-${datum}`;
+  const naamCsv = `tijdregistratie-uren-${datum}.csv`;
+  const t = totalen(db.registraties);
+  const onderwerp = `Back-up Tijdregistratie ${fmtDatum(datum)}`;
+  const tekst = `Back-up Tijdregistratie van ${fmtDatum(datum)}\n` +
+    `${db.klanten.length} klanten, ${db.registraties.length} registraties, ${fmtDec(t.totaal)} in totaal.\n` +
+    `Nog te factureren: ${fmtDec(t.niet_gefactureerd)}.\n\n` +
+    `Terugzetten: open de app > Instellingen > Back-up terugzetten en kies het back-upbestand (.json of .txt).`;
+  const gelukt = () => { db.instellingen.laatsteBackup = nu(); bewaar(); };
+
+  // Niet elke browser deelt elk bestandstype (Chrome op Android weigert .json),
+  // dus proberen we van ruim naar eenvoudig.
+  const csvBestand = () => new File([csvTekst], naamCsv, { type: 'text/csv' });
+  const pogingen = [
+    [new File([jsonTekst], naamJson + '.json', { type: 'application/json' }), csvBestand()],
+    [new File([jsonTekst], naamJson + '.txt', { type: 'text/plain' }), csvBestand()],
+    [new File([jsonTekst], naamJson + '.txt', { type: 'text/plain' })],
+  ];
+  let bijlagen = null, reden = '';
+  if (!navigator.share) reden = 'navigator.share ontbreekt';
+  else if (!navigator.canShare) reden = 'navigator.canShare ontbreekt';
+  else {
+    bijlagen = pogingen.find(f => { try { return navigator.canShare({ files: f }); } catch { return false; } }) || null;
+    if (!bijlagen) reden = 'canShare weigert de bestanden';
+  }
+  // Stap 2 apart: een eigen knop "Delen", zodat navigator.share() rechtstreeks
+  // op een verse tik draait (anders weigert Chrome soms met NotAllowedError).
+  if (bijlagen) {
+    return new Promise(klaar => {
+      openModal(`
+        <h3>Back-up klaar</h3>
+        <p>${bijlagen.length} bestand${bijlagen.length === 1 ? '' : 'en'} klaar om te versturen. Tik op <b>Delen</b> en kies Gmail of Outlook.</p>`,
+        'Delen', () => {
+          navigator.share({ files: bijlagen, title: onderwerp, text: tekst })
+            .then(() => { gelukt(); toast('Back-up verstuurd'); klaar(true); })
+            .catch(e => {
+              if (e.name === 'AbortError') { toast('Back-up geannuleerd'); klaar(false); return; }
+              console.warn('Delen mislukt, val terug op downloaden + mail', e);
+              setTimeout(() => terugval(`${e.name}: ${e.message}`), 50); klaar(true);
+            });
+        });
+    });
+  }
+  terugval(reden);
+  return true;
+
+  function terugval(reden) {
+  // Terugval: bestanden downloaden en de mail-app openen met onderwerp en tekst.
+  download(naamJson + '.json', jsonTekst, 'application/json');
+  setTimeout(() => download(naamCsv, csvTekst, 'text/csv;charset=utf-8'), 400);
+  gelukt();
+  const mailTekst = tekst + `\n\nBijlagen (staan in je map Downloads):\n- ${naamJson}.json\n- ${naamCsv}`;
+  openModal(`
+    <h3>Bestanden gedownload</h3>
+    <p>Je toestel laat niet toe om ze rechtstreeks te delen. De 2 bestanden staan nu in je map <b>Downloads</b>:</p>
+    <p class="klein" style="color:var(--tekst)">• ${naamJson}.json<br>• ${naamCsv}</p>
+    <p>Tik op <b>Mail openen</b> en voeg beide bestanden toe als bijlage (paperclip).</p>
+    <p class="klein zacht" style="font-size:11px;word-break:break-word">Technische info: ${esc(reden)} · ${esc((navigator.userAgent.match(/(Chrome|SamsungBrowser|Firefox|Version)\/[\d.]+/g) || []).join(' ') || navigator.userAgent.slice(0, 80))}${matchMedia('(display-mode: standalone)').matches ? ' · geïnstalleerd' : ' · browser'}</p>`,
+    'Mail openen', () => {
+      location.href = `mailto:?subject=${encodeURIComponent(onderwerp)}&body=${encodeURIComponent(mailTekst)}`;
+    });
+  }
+}
+
+function backupHerinnering() {
+  if (!backupNodig()) return '';
+  const d = dagenSindsBackup();
+  return `
+    <section class="kaart herinnering">
+      <div><b>Tijd voor je back-up</b><br>
+      <span class="zacht klein">${d === null ? 'Je hebt nog geen back-up gemaakt.' : `Laatste back-up ${d} dagen geleden.`}
+      Je gegevens staan enkel op deze gsm.</span></div>
+      <button class="knop primair" id="bk-nu">Versturen</button>
+    </section>`;
+}
+
+function toonInstellingen() {
+  kader({ titel: 'Instellingen & back-up', terugKnop: true });
+  const laatste = db.instellingen.laatsteBackup;
+  view.innerHTML = `
+    <section class="kaart">
+      <h3 style="margin:0 0 4px">Back-up</h3>
+      <p class="zacht klein" style="margin:0 0 14px">Alle gegevens staan enkel op dit toestel. Stuur elke week een back-up naar je eigen e-mailadres: kies Gmail of Outlook in het menu dat opent. Na ${BACKUP_DAGEN} dagen krijg je een herinnering op het dashboard.
+        ${laatste ? `<br>Laatste back-up: ${new Date(laatste).toLocaleString('nl-BE')}` : '<br><b style="color:var(--gevaar)">Nog geen back-up gemaakt.</b>'}</p>
+      <button class="knop primair vol" id="bk-mail">Back-up versturen (mail)</button>
+      <button class="knop vol" id="bk-exp" style="margin-top:10px">Enkel downloaden (.json)</button>
+      <label class="knop vol" style="margin-top:10px">Back-up terugzetten…
+        <input type="file" id="bk-imp" accept="application/json,.json,text/plain,.txt" hidden></label>
+    </section>
+    <section class="kaart">
+      <h3 style="margin:0 0 4px">Export naar Excel</h3>
+      <p class="zacht klein" style="margin:0 0 14px">Alle registraties als CSV-bestand (opent rechtstreeks in Excel).</p>
+      <button class="knop vol" id="csv-all">Alle registraties exporteren</button>
+    </section>
+    <section class="kaart">
+      <h3 style="margin:0 0 4px">Account</h3>
+      <p class="zacht klein" style="margin:0 0 14px">Ingelogd als <b>${esc(slotLaden()?.naam || '')}</b>.</p>
+      <label class="veld-inline">Automatisch vergrendelen na
+        <select id="slot-min">${SLOT_MINUTEN.map(m => `<option value="${m}" ${(slotLaden()?.minuten ?? 5) === m ? 'selected' : ''}>${m} min</option>`).join('')}</select>
+      </label>
+      <span class="zacht klein">buiten de app</span>
+      <div class="knoppen" style="margin-top:12px">
+        <button class="knop" id="ww-wijzig">Wachtwoord wijzigen</button>
+        <button class="knop" id="nu-slot">Nu vergrendelen</button>
+      </div>
+    </section>
+    <section class="kaart">
+      <h3 style="margin:0 0 4px">Gegevens</h3>
+      <p class="zacht klein" style="margin:0 0 14px">${db.klanten.length} klanten · ${db.registraties.length} registraties</p>
+      <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
+      <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
+    </section>
+    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.7</p>
+  `;
+  $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
+  $('#bk-exp').onclick = () => {
+    db.instellingen.laatsteBackup = nu(); bewaar();
+    download(`tijdregistratie-backup-${vandaag()}.json`, JSON.stringify(db, null, 2), 'application/json');
+    toonInstellingen();
+  };
+  $('#bk-imp').onchange = async e => {
+    const bestand = e.target.files[0];
+    if (!bestand) return;
+    try {
+      const data = JSON.parse(await bestand.text());
+      if (!Array.isArray(data.klanten) || !Array.isArray(data.registraties)) throw new Error('Geen geldig back-upbestand.');
+      if (!confirm(`Back-up met ${data.klanten.length} klanten en ${data.registraties.length} registraties terugzetten? De huidige gegevens worden vervangen.`)) return;
+      db = Object.assign(legeDb(), data); bewaar(); toast('Back-up teruggezet'); toonInstellingen();
+    } catch (err) { alert('Terugzetten mislukt: ' + err.message); }
+  };
+  $('#csv-all').onclick = () => db.registraties.length ? exporteerCsv(db.registraties, 'uren-alle') : toast('Nog geen registraties');
+  $('#demo').onclick = () => { laadDemo(); toast('Voorbeeldgegevens toegevoegd'); toonInstellingen(); };
+  $('#slot-min').onchange = e => { const sl = slotLaden(); sl.minuten = +e.target.value; slotBewaren(sl); toast('Opgeslagen'); };
+  $('#ww-wijzig').onclick = toonWachtwoordWijzigen;
+  $('#nu-slot').onclick = vergrendelen;
+  $('#wis').onclick = () => {
+    if (!confirm('ALLE klanten en registraties wissen? Dit kan niet ongedaan gemaakt worden.')) return;
+    if (prompt('Typ WISSEN om te bevestigen') !== 'WISSEN') return;
+    db = legeDb(); bewaar(); toast('Alle gegevens gewist'); toonInstellingen();
+  };
+}
+
+/* ---------------- Voorbeeldgegevens ---------------- */
+function laadDemo() {
+  const k = (naam, btw, contactpersoon, email, telefoon, opmerkingen = '') =>
+    ({ id: nieuwId(), naam, btw, contactpersoon, email, telefoon, opmerkingen, actief: true, aangemaaktOp: nu(), gewijzigdOp: nu() });
+  const klanten = [
+    k('Bakkerij Peeters', 'BE0401234560', 'Jan Peeters', 'jan@bakkerijpeeters.be', '+32 470 12 34 56', 'Offerte 2026-014: renovatie winkel.'),
+    k('Garage Willems', 'BE0812345603', 'Sofie Willems', 'sofie@garagewillems.be', '+32 478 98 76 54'),
+    k('Gemeente Voorbeeld', 'BE0207654333', 'Dienst Patrimonium', 'patrimonium@voorbeeld.be', '+32 3 123 45 67', 'Raamcontract onderhoud.'),
+  ];
+  db.klanten.push(...klanten);
+  const extra = ['Extra stopcontacten keuken', 'Herstelling na waterschade', 'Bijkomende verlichting buiten', 'Spoedinterventie'];
+  const d = new Date();
+  let i = 0;
+  for (let dag = 45; dag >= 0; dag--) {
+    const dt = new Date(d.getFullYear(), d.getMonth(), d.getDate() - dag);
+    if (dt.getDay() === 0 || dt.getDay() === 6) continue;
+    const kl = klanten[i % 3];
+    const binnen = i % 4 !== 0;
+    const start = [420, 450, 480][i % 3];
+    const einde = start + [480, 510, 540, 240][i % 4];
+    const leeftijd = dag;
+    db.registraties.push({
+      id: nieuwId(), klantId: kl.id, datum: isoDatum(dt), start, einde, pauze: einde - start > 300 ? 30 : 0,
+      binnenOfferte: binnen, omschrijving: binnen ? '' : extra[i % extra.length], opmerkingen: '',
+      status: leeftijd > 30 ? 'betaald' : leeftijd > 14 ? 'gefactureerd' : 'niet_gefactureerd',
+      factuurnummer: leeftijd > 14 ? 'F2026-' + pad(10 + Math.floor(leeftijd / 15)) : '',
+      factuurdatum: leeftijd > 14 ? isoDatum(new Date(dt.getFullYear(), dt.getMonth(), dt.getDate() + 3)) : '',
+      betaaldatum: leeftijd > 30 ? isoDatum(new Date(dt.getFullYear(), dt.getMonth(), dt.getDate() + 20)) : '',
+      aangemaaktOp: nu(), gewijzigdOp: nu(),
+    });
+    i++;
+  }
+  bewaar();
+}
+
+
+/* =====================================================================
+   Slot: account (naam + wachtwoord) dat lokaal op het toestel bewaard wordt.
+   Het wachtwoord wordt nooit zelf opgeslagen, enkel een gezouten hash
+   (PBKDF2-SHA256). Er is geen server: wachtwoord vergeten = gegevens
+   wissen en een back-up terugzetten.
+   ===================================================================== */
+const SLOT_SLEUTEL = 'tijdregistratie.slot';
+const SLOT_MINUTEN = [1, 5, 15, 60];
+let ontgrendeld = false;
+let verborgenSinds = null;
+let foutPogingen = 0, wachtTot = 0;
+
+function slotLaden() { try { return JSON.parse(localStorage.getItem(SLOT_SLEUTEL)); } catch { return null; } }
+function slotBewaren(s) { localStorage.setItem(SLOT_SLEUTEL, JSON.stringify(s)); }
+const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+
+async function hashWachtwoord(ww, zout) {
+  if (window.crypto && crypto.subtle) {
+    const sleutel = await crypto.subtle.importKey('raw', new TextEncoder().encode(ww), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(zout), iterations: 150000, hash: 'SHA-256' }, sleutel, 256);
+    return 'pbkdf2:' + hex(bits);
+  }
+  // Noodoplossing als WebCrypto ontbreekt (bv. bepaalde lokale testsituaties)
+  let h = 2166136261 >>> 0;
+  const t = zout + '|' + ww;
+  for (let r = 0; r < 5000; r++) for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i) + r; h = Math.imul(h, 16777619) >>> 0; }
+  return 'fnv:' + h.toString(16);
+}
+
+function slotScherm(inhoud) {
+  const el = $('#slot-scherm');
+  el.innerHTML = `<div class="slot-in">
+      <img src="icons/icon-512.png" alt="KT" class="slot-logo">
+      ${inhoud}
+    </div>`;
+  el.hidden = false;
+  document.body.classList.add('vergrendeld');
+  view.innerHTML = '';
+}
+
+function toonAccountAanmaken() {
+  slotScherm(`
+    <h2>Account aanmaken</h2>
+    <p class="zacht">Kies een naam en een wachtwoord. De app vraagt dit wachtwoord telkens je ze opent.</p>
+    <form id="slot-form" class="form" novalidate>
+      <label>Je naam<input name="naam" autocomplete="username" autocapitalize="words"></label>
+      <label>Wachtwoord<input name="ww" type="password" autocomplete="new-password"></label>
+      <label>Herhaal wachtwoord<input name="ww2" type="password" autocomplete="new-password"></label>
+      <div class="melding fout" id="slot-fout" hidden></div>
+      <button class="knop primair vol">Account aanmaken</button>
+      <p class="zacht klein" style="margin-top:14px">Minstens 4 tekens. Onthoud het goed: wie het wachtwoord vergeet,
+      kan enkel opnieuw beginnen en een back-up terugzetten.</p>
+    </form>`);
+  const f = $('#slot-form');
+  f.naam.focus();
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const fout = t => { const el = $('#slot-fout'); el.textContent = t; el.hidden = false; };
+    const naam = f.naam.value.trim(), ww = f.ww.value;
+    if (!naam) return fout('Vul je naam in.');
+    if (ww.length < 4) return fout('Het wachtwoord moet minstens 4 tekens hebben.');
+    if (ww !== f.ww2.value) return fout('De twee wachtwoorden zijn niet gelijk.');
+    const zout = nieuwId() + nieuwId();
+    slotBewaren({ naam, zout, hash: await hashWachtwoord(ww, zout), minuten: 5, aangemaaktOp: nu() });
+    ontgrendelen();
+    toast('Welkom, ' + naam + '!');
+  };
+}
+
+function toonInloggen() {
+  const s = slotLaden();
+  slotScherm(`
+    <h2>Welkom terug${s.naam ? ', ' + esc(s.naam) : ''}</h2>
+    <p class="zacht">Geef je wachtwoord in om verder te gaan.</p>
+    <form id="slot-form" class="form" novalidate>
+      <input type="text" name="naam" value="${esc(s.naam)}" autocomplete="username" hidden>
+      <label>Wachtwoord<input name="ww" type="password" autocomplete="current-password"></label>
+      <div class="melding fout" id="slot-fout" hidden></div>
+      <button class="knop primair vol">Inloggen</button>
+    </form>
+    <button class="link-knop" id="vergeten">Wachtwoord vergeten?</button>`);
+  const f = $('#slot-form');
+  setTimeout(() => f.ww.focus(), 50);
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const el = $('#slot-fout');
+    if (Date.now() < wachtTot) { el.textContent = `Te veel pogingen. Wacht nog ${Math.ceil((wachtTot - Date.now()) / 1000)} seconden.`; el.hidden = false; return; }
+    if (await hashWachtwoord(f.ww.value, s.zout) === s.hash) { foutPogingen = 0; ontgrendelen(); return; }
+    foutPogingen++;
+    if (foutPogingen >= 5) { wachtTot = Date.now() + 30000; foutPogingen = 0; }
+    el.textContent = 'Wachtwoord niet correct.'; el.hidden = false;
+    f.ww.value = ''; f.ww.focus();
+  };
+  $('#vergeten').onclick = () => {
+    slotScherm(`
+      <h2>Wachtwoord vergeten</h2>
+      <p class="zacht">Het wachtwoord kan niet hersteld worden, want het staat nergens anders dan op dit toestel.</p>
+      <p class="zacht">Wat wel kan: alle gegevens op dit toestel wissen, een nieuw account aanmaken en daarna je laatste
+      back-up uit je mail terugzetten via ⚙ &gt; <b>Back-up terugzetten</b>.</p>
+      <form id="slot-form" class="form" novalidate>
+        <label>Typ WISSEN om alles te wissen<input name="bev" autocomplete="off" autocapitalize="characters"></label>
+        <div class="melding fout" id="slot-fout" hidden></div>
+        <button class="knop gevaar vol">Alles wissen en opnieuw beginnen</button>
+      </form>
+      <button class="link-knop" id="annuleer">Terug naar inloggen</button>`);
+    $('#annuleer').onclick = toonInloggen;
+    $('#slot-form').onsubmit = e => {
+      e.preventDefault();
+      if (e.target.bev.value.trim().toUpperCase() !== 'WISSEN') { const el = $('#slot-fout'); el.textContent = 'Typ WISSEN om te bevestigen.'; el.hidden = false; return; }
+      localStorage.removeItem(SLOT_SLEUTEL);
+      db = legeDb(); bewaar();
+      toonAccountAanmaken();
+    };
+  };
+}
+
+function ontgrendelen() {
+  ontgrendeld = true;
+  const el = $('#slot-scherm');
+  el.hidden = true; el.innerHTML = '';
+  document.body.classList.remove('vergrendeld');
+  route();
+}
+
+function vergrendelen() {
+  ontgrendeld = false;
+  sluitModal();
+  slotLaden() ? toonInloggen() : toonAccountAanmaken();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { verborgenSinds = Date.now(); return; }
+  const s = slotLaden();
+  if (ontgrendeld && s && verborgenSinds && Date.now() - verborgenSinds >= (s.minuten ?? 5) * 60000) vergrendelen();
+  verborgenSinds = null;
+});
+
+function toonWachtwoordWijzigen() {
+  openModal(`
+    <h3>Wachtwoord wijzigen</h3>
+    <div class="form">
+      <label>Huidig wachtwoord<input name="oud" type="password" autocomplete="current-password"></label>
+      <label>Nieuw wachtwoord<input name="ww" type="password" autocomplete="new-password"></label>
+      <label>Herhaal nieuw wachtwoord<input name="ww2" type="password" autocomplete="new-password"></label>
+      <div class="melding fout" id="ww-fout" hidden></div>
+    </div>`, 'Wijzigen', async m => {
+      const s = slotLaden();
+      const fout = t => { const el = $('#ww-fout'); el.textContent = t; el.hidden = false; return false; };
+      if (await hashWachtwoord(m.oud.value, s.zout) !== s.hash) return fout('Het huidige wachtwoord is niet correct.');
+      if (m.ww.value.length < 4) return fout('Het nieuwe wachtwoord moet minstens 4 tekens hebben.');
+      if (m.ww.value !== m.ww2.value) return fout('De twee nieuwe wachtwoorden zijn niet gelijk.');
+      s.zout = nieuwId() + nieuwId();
+      s.hash = await hashWachtwoord(m.ww.value, s.zout);
+      slotBewaren(s);
+      toast('Wachtwoord gewijzigd');
+    });
+}
+
+/* ---------------- Start ---------------- */
+$('#back').onclick = () => terug();
+$('#fab').onclick = () => navigeer(fabDoel);
+$$('.tabbar a').forEach(a => a.addEventListener('click', () => { stapel.length = 0; }));
+window.addEventListener('hashchange', route);
+vergrendelen();
+
+/* Web-app: offline werken en opslag zo goed mogelijk beschermen */
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  navigator.serviceWorker.register('sw.js').catch(e => console.warn('Service worker niet geregistreerd', e));
+}
+if (navigator.storage && navigator.storage.persist) {
+  navigator.storage.persist().catch(() => {});
+}
