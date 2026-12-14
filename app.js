@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.11
+   Tijdregistratie – v0.12
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -494,15 +494,86 @@ function toonKlantForm(id) {
 }
 
 /* ---------------- Uren ---------------- */
+function weekNr(d) {
+  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const dag = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - dag);
+  const jaarStart = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+  return Math.ceil(((t - jaarStart) / 86400000 + 1) / 7);
+}
+
+/* Overzicht per dag: één regel per dag met het totaal, gegroepeerd per week */
+function dagOverzicht(regs, f) {
+  if (!regs.length) return `<div class="kaart leeg" style="margin-top:12px">Geen registraties voor deze filters.</div>`;
+  const perDag = {};
+  for (const r of regs) (perDag[r.datum] ||= []).push(r);
+  let [van, tot] = periodeBereik(f);
+  const datums = Object.keys(perDag).sort();
+  if (van < datums[0] && (f.periode === 'alles' || f.periode === 'aangepast')) van = datums[0];
+  const laatste = datums[datums.length - 1] > vandaag() ? datums[datums.length - 1] : vandaag();
+  if (tot > laatste) tot = laatste;
+  const maxDag = Math.max(480, ...Object.values(perDag).map(rs => rs.reduce((s, r) => s + netto(r), 0)));
+
+  let html = '', weekKey = null, weekRijen = [], weekSom = 0, weekLabel = '';
+  const sluitWeek = () => {
+    if (!weekRijen.length) return;
+    html += `<div class="datum-kop"><span>${weekLabel}</span><span>${fmtUren(weekSom)}</span></div>
+             <div class="lijst">${weekRijen.join('')}</div>`;
+  };
+  const d = new Date(tot + 'T00:00:00'), eind = new Date(van + 'T00:00:00');
+  for (; d >= eind; d.setDate(d.getDate() - 1)) {
+    const iso = isoDatum(d), rs = perDag[iso] || [];
+    const weekend = d.getDay() === 0 || d.getDay() === 6;
+    const ma = new Date(d); ma.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+    const key = isoDatum(ma);
+    if (key !== weekKey) {
+      sluitWeek();
+      const zo = new Date(ma); zo.setDate(ma.getDate() + 6);
+      weekKey = key; weekRijen = []; weekSom = 0;
+      weekLabel = `Week ${weekNr(ma)} · ${ma.toLocaleDateString('nl-BE', { day: 'numeric', month: 'short' })} – ${zo.toLocaleDateString('nl-BE', { day: 'numeric', month: 'short' })}`;
+    }
+    if (!rs.length && weekend) continue;
+    const som = rs.reduce((s, r) => s + netto(r), 0);
+    const binnen = rs.filter(r => r.binnenOfferte).reduce((s, r) => s + netto(r), 0);
+    weekSom += som;
+    const klanten = [...new Set(rs.map(r => klantNaam(r.klantId)))];
+    const km = rs.reduce((s, r) => s + (r.km || 0), 0);
+    weekRijen.push(rs.length ? `
+      <div class="item dag-rij" data-dag="${iso}">
+        <div class="dag-datum"><b>${d.toLocaleDateString('nl-BE', { weekday: 'short' })}</b><span>${d.toLocaleDateString('nl-BE', { day: '2-digit', month: '2-digit' })}</span></div>
+        <div class="item-hoofd">
+          <div class="item-sub" style="color:var(--tekst)">${esc(klanten.join(', '))}</div>
+          <div class="dag-balk"><i class="binnen" style="width:${binnen / maxDag * 100}%"></i><i class="buiten" style="width:${(som - binnen) / maxDag * 100}%"></i></div>
+          <div class="item-sub">${rs.length} registratie${rs.length === 1 ? '' : 's'}${km ? ' · ' + fmtKm(km) : ''}</div>
+        </div>
+        <div class="item-rechts"><span class="uren">${fmtUren(som)}</span><span class="zacht klein">${fmtDec(som)}</span></div>
+      </div>` : `
+      <div class="item dag-rij leeg-dag">
+        <div class="dag-datum"><b>${d.toLocaleDateString('nl-BE', { weekday: 'short' })}</b><span>${d.toLocaleDateString('nl-BE', { day: '2-digit', month: '2-digit' })}</span></div>
+        <div class="item-hoofd"><div class="item-sub">Geen uren</div></div>
+        <div class="item-rechts"><span class="uren zacht">–</span></div>
+      </div>`);
+  }
+  sluitWeek();
+  return html;
+}
+
 function toonUren() {
   kader({ titel: 'Urenregistratie', tab: 'uren', fab: true });
   const f = ui.uren;
-  const regs = filterRegs(f);
+  f.weergave ||= 'lijst';
+  let regs = filterRegs(f);
+  if (f.weergave === 'lijst' && f.dag) regs = regs.filter(r => r.datum === f.dag);
   const t = totalen(regs);
+  const dagen = new Set(regs.map(r => r.datum)).size;
   const klantOpties = [...db.klanten].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'))
     .map(k => `<option value="${k.id}" ${f.klant === k.id ? 'selected' : ''}>${esc(k.naam)}${k.actief ? '' : ' (inactief)'}</option>`).join('');
 
   view.innerHTML = `
+    <div class="seg" style="margin:0 0 10px">
+      <label><input type="radio" name="weergave" value="lijst" ${f.weergave === 'lijst' ? 'checked' : ''}><span>Registraties</span></label>
+      <label><input type="radio" name="weergave" value="dag" ${f.weergave === 'dag' ? 'checked' : ''}><span>Per dag</span></label>
+    </div>
     <div class="filters">
       <select id="f-klant"><option value="">Alle klanten</option>${klantOpties}</select>
       <select id="f-periode">${PERIODES.map(([k, l]) => `<option value="${k}" ${f.periode === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
@@ -518,21 +589,37 @@ function toonUren() {
         ${STATUSSEN.map(s => `<option value="${s}" ${f.status === s ? 'selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}
       </select>
     </div>
+    ${f.weergave === 'lijst' && f.dag ? `
+      <div class="melding info"><span>Enkel ${fmtDatum(f.dag, true)}</span><button type="button" id="dag-terug">Terug naar per dag</button></div>` : ''}
     <div class="samenvatting">
-      <span>${t.aantal} registratie${t.aantal === 1 ? '' : 's'}</span>
-      <span>Totaal <b>${fmtUren(t.totaal)}</b> (${fmtDec(t.totaal)})</span>
-      <span>Buiten offerte <b>${fmtUren(t.buiten)}</b></span>
+      ${f.weergave === 'dag'
+        ? `<span>${dagen} gewerkte dag${dagen === 1 ? '' : 'en'}</span>
+           <span>Totaal <b>${fmtUren(t.totaal)}</b> (${fmtDec(t.totaal)})</span>
+           ${dagen ? `<span>Gemiddeld <b>${fmtUren(Math.round(t.totaal / dagen))}</b> per dag</span>` : ''}`
+        : `<span>${t.aantal} registratie${t.aantal === 1 ? '' : 's'}</span>
+           <span>Totaal <b>${fmtUren(t.totaal)}</b> (${fmtDec(t.totaal)})</span>
+           <span>Buiten offerte <b>${fmtUren(t.buiten)}</b></span>`}
       ${t.km ? `<span>Km <b>${fmtKm(t.km)}</b></span>` : ''}
       ${t.verplaatsing ? `<span>Verplaatsing <b>${fmtEuro(t.verplaatsing)}</b></span>` : ''}
     </div>
-    ${regs.length ? regLijstPerDag(regs) : `<div class="kaart leeg" style="margin-top:12px">Geen registraties voor deze filters.</div>`}
+    ${f.weergave === 'dag'
+      ? dagOverzicht(regs, f)
+      : (regs.length ? regLijstPerDag(regs) : `<div class="kaart leeg" style="margin-top:12px">Geen registraties voor deze filters.</div>`)}
     ${regs.length ? `<button class="knop vol" id="csv" style="margin-top:4px">Exporteer deze lijst (CSV voor Excel)</button>` : ''}
   `;
-  const zet = (sel, sleutel) => { const el = $(sel); if (el) el.onchange = () => { f[sleutel] = el.value; toonUren(); }; };
+  const zet = (sel, sleutel) => { const el = $(sel); if (el) el.onchange = () => { f[sleutel] = el.value; f.dag = ''; toonUren(); }; };
   zet('#f-klant', 'klant'); zet('#f-periode', 'periode'); zet('#f-offerte', 'offerte');
   zet('#f-status', 'status'); zet('#f-van', 'van'); zet('#f-tot', 'tot');
+  $$('input[name=weergave]').forEach(i => i.onchange = () => { f.weergave = i.value; f.dag = ''; toonUren(); window.scrollTo(0, 0); });
+  if ($('#dag-terug')) $('#dag-terug').onclick = () => { f.dag = ''; f.weergave = 'dag'; toonUren(); };
   if ($('#csv')) $('#csv').onclick = () => exporteerCsv(regs, 'uren-selectie');
   bindRegKliks(view);
+  if (f.weergave === 'dag') {
+    view.onclick = e => {
+      const rij = e.target.closest('[data-dag]');
+      if (rij) { f.dag = rij.dataset.dag; f.weergave = 'lijst'; toonUren(); window.scrollTo(0, 0); }
+    };
+  }
 }
 
 function tijdOpties(van, tot, gekozen, fmt = minNaarTijd) {
@@ -1000,7 +1087,7 @@ function toonInstellingen() {
       <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
       <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
     </section>
-    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.11</p>
+    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.12</p>
   `;
   $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
   $('#bk-exp').onclick = () => {

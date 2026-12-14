@@ -248,3 +248,14 @@ body.vergrendeld .topbar, body.vergrendeld .tabbar, body.vergrendeld .fab, body.
 .nav-knoppen .knop { flex: 1; min-height: 42px; font-size: 14px; }
 .verpl-regel { margin: -4px 4px 12px; font-size: 13.5px; color: var(--zacht); }
 .verpl-regel b { color: var(--tekst); }
+
+/* Overzicht per dag */
+.dag-rij { align-items: center; }
+.dag-datum { flex: none; width: 46px; display: flex; flex-direction: column; align-items: center; line-height: 1.2; }
+.dag-datum b { text-transform: capitalize; font-size: 14px; }
+.dag-datum span { font-size: 12px; color: var(--zacht); }
+.dag-balk { display: flex; height: 7px; border-radius: 99px; overflow: hidden; background: var(--lijn); margin: 5px 0 4px; }
+.dag-balk i { display: block; height: 100%; }
+.dag-balk .binnen { background: var(--binnen); }
+.dag-balk .buiten { background: var(--buiten); }
+.leeg-dag { opacity: .55; cursor: default; }
