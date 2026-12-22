@@ -259,3 +259,30 @@ body.vergrendeld .topbar, body.vergrendeld .tabbar, body.vergrendeld .fab, body.
 .dag-balk .binnen { background: var(--binnen); }
 .dag-balk .buiten { background: var(--buiten); }
 .leeg-dag { opacity: .55; cursor: default; }
+
+/* Kluis (logins) */
+.login-item { padding: 12px 14px; border-bottom: 1px solid var(--lijn); }
+.login-item:last-child { border-bottom: 0; }
+.login-kop { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+.login-kop .link-knop { margin: 0; }
+.login-rij { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 2px 8px; margin-top: 8px; font-size: 14px; }
+.login-rij > span:first-child { grid-column: 1 / -1; font-size: 12.5px; }
+.login-rij code { min-width: 0; overflow-wrap: anywhere; font-size: 15px; background: #f3f3f3; padding: 5px 8px; border-radius: 6px; }
+.login-rij a { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
+.mini { border: 1px solid var(--lijn); background: #fff; border-radius: 8px; padding: 5px 9px; font-size: 12.5px; font-weight: 600; cursor: pointer; flex: none; }
+
+/* Planning */
+.maand-kop { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.maand-kop h3 { margin: 0; font-size: 17px; }
+.maand.huidig { border-color: #111; border-width: 1.5px; }
+.maand.voorbij { opacity: .7; }
+.plan-item { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--lijn); cursor: pointer; }
+.plan-item:last-of-type { margin-bottom: 10px; }
+.plan-item.st-afgerond .item-titel { text-decoration: line-through; color: var(--zacht); }
+.plan-item.st-idee .item-titel { color: var(--zacht); font-style: italic; }
+.label.plan-idee { background: #eceff1; color: var(--zacht); }
+.label.plan-gepland { background: var(--st-gef-bg); color: var(--st-gef); }
+.label.plan-bevestigd { background: var(--st-bet-bg); color: var(--st-bet); }
+.label.plan-afgerond { background: #eceff1; color: var(--zacht); }
+.plan-nieuw { min-height: 42px; font-size: 14px; }
+.tabbar a span { font-size: 11px; }

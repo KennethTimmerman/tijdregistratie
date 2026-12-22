@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.12
+   Tijdregistratie – v0.13
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -13,7 +13,7 @@ const STATUSSEN = ['niet_gefactureerd', 'gefactureerd', 'betaald'];
 const STATUS_LABEL = { niet_gefactureerd: 'Niet gefactureerd', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
 const STATUS_KORT = { niet_gefactureerd: 'Te factureren', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
 
-function legeDb() { return { versie: 1, klanten: [], registraties: [], instellingen: {} }; }
+function legeDb() { return { versie: 1, klanten: [], registraties: [], planning: [], kluis: null, instellingen: {} }; }
 
 const Opslag = {
   laad() {
@@ -306,6 +306,7 @@ function route() {
     uren: toonUren,
     registratie: () => toonRegForm(a === 'nieuw' ? null : a, b),
     facturatie: toonFacturatie,
+    planning: toonPlanning,
     instellingen: toonInstellingen,
   };
   sluitModal();
@@ -351,6 +352,7 @@ function toonDashboard() {
         <div class="item-rechts"><span class="uren">${fmtUren(k.t.totaal)}</span></div>
       </a>`).join('')}</div>`
       : `<div class="kaart leeg">Geen registraties in deze periode.</div>`}
+    ${planningKaart()}
     <div class="sectie-titel"><span>Laatste registraties</span><a href="#/uren">Alles bekijken</a></div>
     ${db.registraties.length
       ? `<div class="lijst">${[...db.registraties].sort(sorteerRegs).slice(0, 5).map(r => regItem(r, { metDatum: true })).join('')}</div>`
@@ -426,6 +428,7 @@ function toonKlant(id) {
         <button class="knop" id="actief">${k.actief ? 'Inactief zetten' : 'Activeren'}</button>
       </div>
     </section>
+    ${kluisBlok(k)}
     ${totaalBlok(t, 'Totaal gepresteerd (alle periodes)', k.id)}
     <div class="sectie-titel"><span>Registraties (${regs.length})</span></div>
     ${regs.length ? regLijstPerDag(regs, { metKlant: false }) : `<div class="kaart leeg">Nog geen uren voor deze klant.</div>`}
@@ -435,6 +438,7 @@ function toonKlant(id) {
     toast(k.actief ? 'Klant geactiveerd' : 'Klant op inactief gezet');
     toonKlant(id);
   };
+  bindKluis(k);
   bindRegKliks(view);
 }
 
@@ -1087,7 +1091,7 @@ function toonInstellingen() {
       <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
       <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
     </section>
-    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.12</p>
+    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.13</p>
   `;
   $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
   $('#bk-exp').onclick = () => {
@@ -1102,7 +1106,7 @@ function toonInstellingen() {
       const data = JSON.parse(await bestand.text());
       if (!Array.isArray(data.klanten) || !Array.isArray(data.registraties)) throw new Error('Geen geldig back-upbestand.');
       if (!confirm(`Back-up met ${data.klanten.length} klanten en ${data.registraties.length} registraties terugzetten? De huidige gegevens worden vervangen.`)) return;
-      db = Object.assign(legeDb(), data); bewaar(); toast('Back-up teruggezet'); toonInstellingen();
+      db = Object.assign(legeDb(), data); bewaar(); await kluisOpenen(kluisWw); toast('Back-up teruggezet'); toonInstellingen();
     } catch (err) { alert('Terugzetten mislukt: ' + err.message); }
   };
   $('#csv-all').onclick = () => db.registraties.length ? exporteerCsv(db.registraties, 'uren-alle') : toast('Nog geen registraties');
@@ -1113,7 +1117,7 @@ function toonInstellingen() {
   $('#wis').onclick = () => {
     if (!confirm('ALLE klanten en registraties wissen? Dit kan niet ongedaan gemaakt worden.')) return;
     if (prompt('Typ WISSEN om te bevestigen') !== 'WISSEN') return;
-    db = legeDb(); bewaar(); toast('Alle gegevens gewist'); toonInstellingen();
+    db = legeDb(); bewaar(); kluisItems = []; kluisFout = false; toast('Alle gegevens gewist'); toonInstellingen();
   };
 }
 
@@ -1218,7 +1222,7 @@ function toonAccountAanmaken() {
     if (ww !== f.ww2.value) return fout('De twee wachtwoorden zijn niet gelijk.');
     const zout = nieuwId() + nieuwId();
     slotBewaren({ naam, zout, hash: await hashWachtwoord(ww, zout), minuten: 5, aangemaaktOp: nu() });
-    ontgrendelen();
+    await ontgrendelen(ww);
     toast('Welkom, ' + naam + '!');
   };
 }
@@ -1241,7 +1245,7 @@ function toonInloggen() {
     e.preventDefault();
     const el = $('#slot-fout');
     if (Date.now() < wachtTot) { el.textContent = `Te veel pogingen. Wacht nog ${Math.ceil((wachtTot - Date.now()) / 1000)} seconden.`; el.hidden = false; return; }
-    if (await hashWachtwoord(f.ww.value, s.zout) === s.hash) { foutPogingen = 0; ontgrendelen(); return; }
+    if (await hashWachtwoord(f.ww.value, s.zout) === s.hash) { foutPogingen = 0; await ontgrendelen(f.ww.value); return; }
     foutPogingen++;
     if (foutPogingen >= 5) { wachtTot = Date.now() + 30000; foutPogingen = 0; }
     el.textContent = 'Wachtwoord niet correct.'; el.hidden = false;
@@ -1270,7 +1274,8 @@ function toonInloggen() {
   };
 }
 
-function ontgrendelen() {
+async function ontgrendelen(ww) {
+  if (ww) await kluisOpenen(ww);
   ontgrendeld = true;
   const el = $('#slot-scherm');
   el.hidden = true; el.innerHTML = '';
@@ -1280,6 +1285,7 @@ function ontgrendelen() {
 
 function vergrendelen() {
   ontgrendeld = false;
+  kluisWw = null; kluisItems = null;
   sluitModal();
   slotLaden() ? toonInloggen() : toonAccountAanmaken();
 }
@@ -1308,8 +1314,263 @@ function toonWachtwoordWijzigen() {
       s.zout = nieuwId() + nieuwId();
       s.hash = await hashWachtwoord(m.ww.value, s.zout);
       slotBewaren(s);
+      if (kluisItems && kluisMogelijk()) await kluisBewaren(kluisItems, m.ww.value);
+      kluisWw = m.ww.value;
       toast('Wachtwoord gewijzigd');
     });
+}
+
+
+/* =====================================================================
+   Kluis: logins en wachtwoorden per klant, versleuteld (AES-GCM) met een
+   sleutel die afgeleid wordt van het app-wachtwoord (PBKDF2-SHA256).
+   In de opslag en in de back-up staat enkel onleesbare tekst.
+   ===================================================================== */
+let kluisWw = null, kluisItems = null, kluisFout = false;
+const kluisMogelijk = () => !!(window.crypto && crypto.subtle);
+function naarB64(buf) { const b = new Uint8Array(buf); let s = ''; for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s); }
+const vanB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+async function kluisSleutel(ww, zout) {
+  const basis = await crypto.subtle.importKey('raw', new TextEncoder().encode(ww), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: new TextEncoder().encode(zout), iterations: 200000, hash: 'SHA-256' },
+    basis, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function kluisOntsleutel(ww, kluis = db.kluis) {
+  if (!kluis || !kluis.data) return [];
+  const sleutel = await kluisSleutel(ww, kluis.zout);
+  const tekst = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: vanB64(kluis.iv) }, sleutel, vanB64(kluis.data));
+  return JSON.parse(new TextDecoder().decode(tekst));
+}
+async function kluisBewaren(items = kluisItems, ww = kluisWw) {
+  const zout = nieuwId() + nieuwId();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sleutel = await kluisSleutel(ww, zout);
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, sleutel, new TextEncoder().encode(JSON.stringify(items)));
+  db.kluis = { versie: 1, zout, iv: naarB64(iv), data: naarB64(data) };
+  bewaar();
+}
+async function kluisOpenen(ww) {
+  kluisWw = ww;
+  if (!kluisMogelijk()) { kluisItems = null; kluisFout = false; return; }
+  try { kluisItems = await kluisOntsleutel(ww); kluisFout = false; }
+  catch { kluisItems = null; kluisFout = true; }
+}
+
+function kluisBlok(k) {
+  if (!kluisMogelijk()) return `<section class="kaart"><h3 style="margin:0 0 4px">🔒 Logins & wachtwoorden</h3>
+    <p class="zacht klein" style="margin:0">Enkel beschikbaar in de geïnstalleerde app (beveiligde verbinding).</p></section>`;
+  if (kluisFout) return `<section class="kaart"><h3 style="margin:0 0 4px">🔒 Logins & wachtwoorden</h3>
+    <p class="zacht klein" style="margin:0 0 10px">De logins komen uit een back-up die met een ander app-wachtwoord gemaakt werd.
+    Geef dat wachtwoord om ze te openen; daarna worden ze met je huidige wachtwoord beveiligd.</p>
+    <form id="kluis-oud" class="form" style="display:flex;gap:8px;align-items:flex-end">
+      <label style="flex:1;margin:0">Wachtwoord van de back-up<input name="ww" type="password" autocomplete="off"></label>
+      <button class="knop primair">Openen</button></form></section>`;
+  const items = (kluisItems || []).filter(i => i.klantId === k.id).sort((a, b) => a.titel.localeCompare(b.titel, 'nl'));
+  return `<section class="kaart">
+    <h3 style="margin:0 0 4px">🔒 Logins & wachtwoorden</h3>
+    <p class="zacht klein" style="margin:0 0 10px">Versleuteld bewaard met je app-wachtwoord.${kluisWw && kluisWw.length < 8 ? ' <b style="color:var(--gevaar)">Je app-wachtwoord is kort: kies er een van minstens 8 tekens (⚙ → Wachtwoord wijzigen) om deze gegevens goed te beschermen.</b>' : ''}</p>
+    ${items.length ? `<div class="lijst" style="margin-bottom:10px">${items.map(i => `
+      <div class="login-item">
+        <div class="login-kop"><b>${esc(i.titel)}</b><button class="link-knop" data-login-bewerk="${i.id}">Bewerken</button></div>
+        ${i.gebruiker ? `<div class="login-rij"><span class="zacht">Gebruiker</span><code>${esc(i.gebruiker)}</code><button class="mini" data-kopieer="g:${i.id}">Kopieer</button></div>` : ''}
+        ${i.wachtwoord ? `<div class="login-rij"><span class="zacht">Wachtwoord</span><code data-ww="${i.id}">••••••••</code>
+          <button class="mini" data-toon="${i.id}">Toon</button><button class="mini" data-kopieer="w:${i.id}">Kopieer</button></div>` : ''}
+        ${i.url ? `<div class="login-rij"><span class="zacht">Adres</span><a href="${esc(/^https?:\/\//i.test(i.url) ? i.url : 'https://' + i.url)}" target="_blank" rel="noopener">${esc(i.url)}</a></div>` : ''}
+        ${i.notitie ? `<div class="opm" style="margin-top:6px">${esc(i.notitie)}</div>` : ''}
+      </div>`).join('')}</div>` : `<p class="zacht klein" style="margin:0 0 10px">Nog geen logins voor deze klant.</p>`}
+    <button class="knop vol" id="login-nieuw">+ Login toevoegen</button>
+  </section>`;
+}
+
+function bindKluis(k) {
+  const oud = $('#kluis-oud');
+  if (oud) oud.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const items = await kluisOntsleutel(e.target.ww.value);
+      kluisItems = items; kluisFout = false;
+      await kluisBewaren();
+      toast('Logins geopend en opnieuw beveiligd');
+      toonKlant(k.id);
+    } catch { toast('Wachtwoord niet correct'); }
+  };
+  if ($('#login-nieuw')) $('#login-nieuw').onclick = () => loginForm(k, null);
+  $$('[data-login-bewerk]').forEach(b => b.onclick = () => loginForm(k, kluisItems.find(i => i.id === b.dataset.loginBewerk)));
+  $$('[data-toon]').forEach(b => b.onclick = () => {
+    const el = $(`[data-ww="${b.dataset.toon}"]`), item = kluisItems.find(i => i.id === b.dataset.toon);
+    const zichtbaar = b.textContent === 'Verberg';
+    el.textContent = zichtbaar ? '••••••••' : item.wachtwoord;
+    b.textContent = zichtbaar ? 'Toon' : 'Verberg';
+    if (!zichtbaar) setTimeout(() => { if (el.isConnected) { el.textContent = '••••••••'; b.textContent = 'Toon'; } }, 30000);
+  });
+  $$('[data-kopieer]').forEach(b => b.onclick = async () => {
+    const [soort, id] = b.dataset.kopieer.split(':');
+    const item = kluisItems.find(i => i.id === id);
+    try { await navigator.clipboard.writeText(soort === 'w' ? item.wachtwoord : item.gebruiker); toast('Gekopieerd'); }
+    catch { toast('Kopiëren lukt niet op dit toestel'); }
+  });
+}
+
+function loginForm(k, item) {
+  const i = item || { titel: '', gebruiker: '', wachtwoord: '', url: '', notitie: '' };
+  const m = $('#modal');
+  m.innerHTML = `<form class="modal-in" id="lf" novalidate>
+      <h3>${item ? 'Login bewerken' : 'Login toevoegen'}</h3>
+      <p>${esc(k.naam)}</p>
+      <div class="form">
+        <label><span class="verplicht">Waarvoor</span><input name="titel" value="${esc(i.titel)}" placeholder="bv. Alarmcentrale, Wifi, Fluvius-portaal" autocomplete="off"></label>
+        <label>Gebruikersnaam<input name="gebruiker" value="${esc(i.gebruiker)}" autocomplete="off" autocapitalize="off"></label>
+        <label>Wachtwoord / code<input name="wachtwoord" value="${esc(i.wachtwoord)}" autocomplete="new-password" autocapitalize="off" spellcheck="false"></label>
+        <label>Adres (website of IP)<input name="url" value="${esc(i.url)}" autocomplete="off" autocapitalize="off" placeholder="optioneel"></label>
+        <label>Notitie<textarea name="notitie" placeholder="optioneel">${esc(i.notitie)}</textarea></label>
+        <div class="melding fout" id="lf-fout" hidden></div>
+      </div>
+      <div class="knoppen">
+        ${item ? '<button type="button" class="knop gevaar" id="lf-weg">Verwijderen</button>' : ''}
+        <button type="button" class="knop" data-annuleer>Annuleren</button>
+        <button class="knop primair">Opslaan</button>
+      </div></form>`;
+  m.hidden = false;
+  m.onclick = e => { if (e.target === m) sluitModal(); };
+  $('[data-annuleer]', m).onclick = sluitModal;
+  if ($('#lf-weg')) $('#lf-weg').onclick = async () => {
+    if (!confirm(`Login "${i.titel}" verwijderen?`)) return;
+    kluisItems = kluisItems.filter(x => x.id !== item.id);
+    await kluisBewaren(); sluitModal(); toast('Login verwijderd'); toonKlant(k.id);
+  };
+  $('#lf').onsubmit = async e => {
+    e.preventDefault();
+    const f = e.target.elements;
+    if (!f.titel.value.trim()) { const el = $('#lf-fout'); el.textContent = 'Vul in waarvoor deze login dient.'; el.hidden = false; return; }
+    const nieuw = { titel: f.titel.value.trim(), gebruiker: f.gebruiker.value.trim(), wachtwoord: f.wachtwoord.value,
+      url: f.url.value.trim(), notitie: f.notitie.value.trim(), gewijzigdOp: nu() };
+    if (item) Object.assign(item, nieuw);
+    else (kluisItems ||= []).push({ id: nieuwId(), klantId: k.id, ...nieuw });
+    await kluisBewaren(); sluitModal(); toast('Login opgeslagen'); toonKlant(k.id);
+  };
+}
+
+/* =====================================================================
+   Planning: grove planning per maand voor toekomstige projecten
+   ===================================================================== */
+const PLAN_STATUS = { idee: 'Idee', gepland: 'Gepland', bevestigd: 'Bevestigd', afgerond: 'Afgerond' };
+const maandKey = d => d.getFullYear() + '-' + pad(d.getMonth() + 1);
+const maandNaam = key => { const [y, m] = key.split('-').map(Number); const t = new Date(y, m - 1, 1).toLocaleDateString('nl-BE', { month: 'long', year: 'numeric' }); return t.charAt(0).toUpperCase() + t.slice(1); };
+function werkdagenIn(key) { const [y, m] = key.split('-').map(Number); let n = 0; for (let d = new Date(y, m - 1, 1); d.getMonth() === m - 1; d.setDate(d.getDate() + 1)) if (d.getDay() % 6) n++; return n; }
+const fmtDagen = d => d.toLocaleString('nl-BE', { maximumFractionDigits: 1 }) + (d === 1 ? ' dag' : ' dagen');
+
+function toonPlanning() {
+  kader({ titel: 'Planning', tab: 'planning' });
+  ui.plan ||= { aantal: 6, verleden: false };
+  const p = ui.plan;
+  const nuKey = maandKey(new Date());
+  const maanden = [];
+  for (let i = p.verleden ? -3 : 0; i < p.aantal; i++) { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + i); maanden.push(maandKey(d)); }
+  for (const it of db.planning) if (!maanden.includes(it.maand) && (it.maand > nuKey || p.verleden)) maanden.push(it.maand);
+  maanden.sort();
+
+  view.innerHTML = `
+    <div class="chips">
+      ${[[6, '6 maanden'], [12, '12 maanden']].map(([n, l]) => `<button class="chip ${p.aantal === n ? 'aan' : ''}" data-aantal="${n}">${l}</button>`).join('')}
+      <button class="chip ${p.verleden ? 'aan' : ''}" id="plan-verleden">Ook voorbije maanden</button>
+    </div>
+    ${maanden.map(key => {
+      const items = db.planning.filter(i => i.maand === key).sort((a, b) => a.titel.localeCompare(b.titel, 'nl'));
+      const actief = items.filter(i => i.status !== 'afgerond' && i.status !== 'idee');
+      const dagen = actief.reduce((s, i) => s + (i.dagen || 0), 0);
+      const wd = werkdagenIn(key);
+      const pct = Math.min(100, dagen / wd * 100);
+      return `<section class="kaart maand ${key === nuKey ? 'huidig' : ''} ${key < nuKey ? 'voorbij' : ''}">
+        <div class="maand-kop"><h3>${maandNaam(key)}${key === nuKey ? ' <span class="label binnen">nu</span>' : ''}</h3>
+          <span class="zacht klein">${fmtDagen(dagen)} / ${wd} werkdagen</span></div>
+        <div class="balk" style="margin:8px 0 10px"><i class="${dagen > wd ? 'buiten' : 'binnen'}" style="width:${pct}%"></i></div>
+        ${items.map(i => {
+          const k = klantVan(i.klantId);
+          const gepresteerd = i.klantId ? db.registraties.filter(r => r.klantId === i.klantId && r.datum.startsWith(key)).reduce((s, r) => s + netto(r), 0) : 0;
+          return `<div class="plan-item st-${i.status}" data-plan="${i.id}">
+            <div class="item-hoofd">
+              <div class="item-titel">${esc(i.titel)}</div>
+              <div class="item-sub">${[k ? esc(k.naam) : '', i.notitie ? esc(i.notitie) : '', gepresteerd ? `al ${fmtUren(gepresteerd)} gepresteerd` : ''].filter(Boolean).join(' · ') || '&nbsp;'}</div>
+            </div>
+            <div class="item-rechts"><span class="uren">${i.dagen ? fmtDagen(i.dagen) : '–'}</span><span class="label plan-${i.status}">${PLAN_STATUS[i.status]}</span></div>
+          </div>`;
+        }).join('')}
+        <button class="knop vol plan-nieuw" data-maand="${key}">+ Project voor ${maandNaam(key).split(' ')[0].toLowerCase()}</button>
+      </section>`;
+    }).join('')}
+    ${db.planning.length ? `<button class="knop vol" id="plan-csv">Exporteer planning (CSV voor Excel)</button>` : ''}
+    <p class="zacht klein" style="text-align:center;margin-top:10px">De balk telt projecten met status Gepland en Bevestigd, in werkdagen (ma–vr).</p>
+  `;
+  $$('[data-aantal]').forEach(b => b.onclick = () => { p.aantal = +b.dataset.aantal; toonPlanning(); });
+  $('#plan-verleden').onclick = () => { p.verleden = !p.verleden; toonPlanning(); };
+  $$('.plan-nieuw').forEach(b => b.onclick = () => planForm(null, b.dataset.maand));
+  $$('[data-plan]').forEach(el => el.onclick = () => planForm(db.planning.find(i => i.id === el.dataset.plan)));
+  if ($('#plan-csv')) $('#plan-csv').onclick = () => {
+    const kop = ['Maand', 'Project', 'Klant', 'Geschatte dagen', 'Status', 'Notitie'];
+    const rijen = [...db.planning].sort((a, b) => a.maand.localeCompare(b.maand)).map(i =>
+      [maandNaam(i.maand), i.titel, i.klantId ? klantNaam(i.klantId) : '', i.dagen ? String(i.dagen).replace('.', ',') : '', PLAN_STATUS[i.status], i.notitie]);
+    download(`planning-${vandaag()}.csv`, '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
+    toast('CSV-bestand aangemaakt');
+  };
+}
+
+function planForm(item, maand) {
+  const i = item || { maand, klantId: '', titel: '', dagen: 0, status: 'gepland', notitie: '' };
+  const klanten = actieveKlanten();
+  if (i.klantId && !klanten.some(k => k.id === i.klantId) && klantVan(i.klantId)) klanten.unshift(klantVan(i.klantId));
+  const m = $('#modal');
+  m.innerHTML = `<form class="modal-in" id="pf" novalidate>
+      <h3>${item ? 'Project bewerken' : 'Project plannen'}</h3>
+      <div class="form">
+        <label><span class="verplicht">Project / omschrijving</span><input name="titel" value="${esc(i.titel)}" placeholder="bv. Renovatie keuken, nieuwbouw Janssens"></label>
+        <div class="rij2">
+          <label>Maand<input name="maand" type="month" value="${i.maand}"></label>
+          <label>Geschatte dagen<input name="dagen" inputmode="decimal" value="${getalVeld(i.dagen)}" placeholder="bv. 5"></label>
+        </div>
+        <label>Klant<select name="klantId"><option value="">— (nog) geen klant —</option>
+          ${klanten.map(k => `<option value="${k.id}" ${k.id === i.klantId ? 'selected' : ''}>${esc(k.naam)}</option>`).join('')}</select></label>
+        <div class="veld">Status<div class="seg">
+          ${Object.entries(PLAN_STATUS).map(([k, l]) => `<label><input type="radio" name="status" value="${k}" ${i.status === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}
+        </div></div>
+        <label>Notitie<textarea name="notitie" placeholder="optioneel: materiaal, afspraken, ...">${esc(i.notitie)}</textarea></label>
+        <div class="melding fout" id="pf-fout" hidden></div>
+      </div>
+      <div class="knoppen">
+        ${item ? '<button type="button" class="knop gevaar" id="pf-weg">Verwijderen</button>' : ''}
+        <button type="button" class="knop" data-annuleer>Annuleren</button>
+        <button class="knop primair">Opslaan</button>
+      </div></form>`;
+  m.hidden = false;
+  m.onclick = e => { if (e.target === m) sluitModal(); };
+  $('[data-annuleer]', m).onclick = sluitModal;
+  if ($('#pf-weg')) $('#pf-weg').onclick = () => {
+    if (!confirm(`Project "${i.titel}" uit de planning verwijderen?`)) return;
+    db.planning = db.planning.filter(x => x.id !== item.id); bewaar(); sluitModal(); toast('Verwijderd'); toonPlanning();
+  };
+  $('#pf').onsubmit = e => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const fout = t => { const el = $('#pf-fout'); el.textContent = t; el.hidden = false; };
+    if (!f.titel.value.trim()) return fout('Vul een project of omschrijving in.');
+    if (!/^\d{4}-\d{2}$/.test(f.maand.value)) return fout('Kies een maand.');
+    const nieuw = { maand: f.maand.value, titel: f.titel.value.trim(), dagen: getalOf0(f.dagen.value), klantId: f.klantId.value,
+      status: f.status.value || 'gepland', notitie: f.notitie.value.trim(), gewijzigdOp: nu() };
+    if (item) Object.assign(item, nieuw);
+    else db.planning.push({ id: nieuwId(), aangemaaktOp: nu(), ...nieuw });
+    bewaar(); sluitModal(); toast('Planning opgeslagen'); toonPlanning();
+  };
+}
+
+function planningKaart() {
+  const d = new Date(); d.setDate(1);
+  const keys = [0, 1, 2].map(i => { const x = new Date(d); x.setMonth(d.getMonth() + i); return maandKey(x); });
+  if (!db.planning.some(i => keys.includes(i.maand))) return '';
+  return `<div class="sectie-titel"><span>Planning</span><a href="#/planning">Bekijken</a></div>
+    <div class="stats3">${keys.map(k => {
+      const dagen = db.planning.filter(i => i.maand === k && (i.status === 'gepland' || i.status === 'bevestigd')).reduce((s, i) => s + (i.dagen || 0), 0);
+      return `<a class="stat" href="#/planning" style="border-top-color:var(--accent)"><div class="stat-l">${maandNaam(k).split(' ')[0]}</div><div class="stat-v">${fmtDagen(dagen)}</div><div class="stat-l">van ${werkdagenIn(k)}</div></a>`;
+    }).join('')}</div>`;
 }
 
 /* ---------------- Start ---------------- */
