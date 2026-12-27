@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.14 (naam, logo en opslag per klant: zie config.js)
+   Tijdregistratie – v0.15 (naam, logo en opslag per klant: zie config.js)
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -9,7 +9,8 @@
 /* ---------------- Opslag ---------------- */
 const APP = Object.assign({ naam: 'Tijdregistratie', kort: 'Tijdregistratie', slug: 'tijdregistratie', opslag: 'tijdregistratie',
   demoWerk: ['Extra werk', 'Herstelling', 'Spoedinterventie'] }, self.APP || {});
-const VERSIE = 'v0.14';
+const VERSIE = 'v0.15';
+const MATERIALEN = !!(APP.functies && APP.functies.materialen);
 const SLEUTEL = APP.opslag + '.v1';
 if (APP.accent2) document.documentElement.style.setProperty('--accent-2', APP.accent2);
 
@@ -17,7 +18,7 @@ const STATUSSEN = ['niet_gefactureerd', 'gefactureerd', 'betaald'];
 const STATUS_LABEL = { niet_gefactureerd: 'Niet gefactureerd', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
 const STATUS_KORT = { niet_gefactureerd: 'Te factureren', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
 
-function legeDb() { return { versie: 1, klanten: [], registraties: [], planning: [], kluis: null, instellingen: {} }; }
+function legeDb() { return { versie: 1, klanten: [], registraties: [], planning: [], artikels: [], kluis: null, instellingen: {} }; }
 
 const Opslag = {
   laad() {
@@ -192,7 +193,7 @@ function labels(r) {
 function regItem(r, { metKlant = true, metDatum = false, checkbox = false } = {}) {
   const tijd = `${minNaarTijd(r.start)}–${minNaarTijd(r.einde)}${r.pauze ? ' · pauze ' + fmtUren(r.pauze) : ''}`;
   const titel = metKlant ? esc(klantNaam(r.klantId)) : esc(tijd);
-  const sub = [metDatum ? fmtDatum(r.datum) : '', metKlant ? tijd : '', r.km ? fmtKm(r.km) : '', r.omschrijving || r.opmerkingen || '']
+  const sub = [metDatum ? fmtDatum(r.datum) : '', metKlant ? tijd : '', r.km ? fmtKm(r.km) : '', r.materialen?.length ? `${r.materialen.length} materia${r.materialen.length === 1 ? 'al' : 'len'}` : '', r.omschrijving || r.opmerkingen || '']
     .filter(Boolean).map(esc).join(' · ');
   return `
     <div class="item" data-reg="${r.id}">
@@ -432,6 +433,7 @@ function toonKlant(id) {
         <button class="knop" id="actief">${k.actief ? 'Inactief zetten' : 'Activeren'}</button>
       </div>
     </section>
+    ${MATERIALEN ? materiaalBlok(regs) : ''}
     ${kluisBlok(k)}
     ${totaalBlok(t, 'Totaal gepresteerd (alle periodes)', k.id)}
     <div class="sectie-titel"><span>Registraties (${regs.length})</span></div>
@@ -692,6 +694,12 @@ function toonRegForm(id, presetKlant) {
         <textarea name="omschrijving" placeholder="Welke bijkomende prestaties werden geleverd?">${esc(r.omschrijving)}</textarea>
       </label>
       <label>Opmerkingen<textarea name="opmerkingen" placeholder="Optioneel">${esc(r.opmerkingen)}</textarea></label>
+      ${MATERIALEN ? `
+      <div class="veld" id="mat-veld">Materialen
+        <div id="mat-lijst"></div>
+        <button type="button" class="knop vol mat-plus" id="mat-plus" data-slot>+ Materiaal toevoegen</button>
+        <datalist id="art-lijst">${artikellijst().map(a => `<option value="${esc(a.naam)}">`).join('')}</datalist>
+      </div>` : ''}
 
       <label>Werfadres<input name="werfadres" list="werf-lijst" value="${esc(r.werfadres || '')}" placeholder="Straat nr, postcode gemeente" autocomplete="off"></label>
       <datalist id="werf-lijst"></datalist>
@@ -742,6 +750,42 @@ function toonRegForm(id, presetKlant) {
   $('#ontgrendel').onclick = () => { vergrendeld = false; zetSlot(); };
   zetSlot(); bijwerken();
 
+  // Materialen (enkel als de functie aan staat in config.js)
+  let mats = (r.materialen || []).map(m => ({ ...m }));
+  function matLezen() {
+    $$('.mat-regel', form).forEach((el, i) => {
+      mats[i].naam = $('.mat-naam', el).value.trim();
+      mats[i].aantal = getalOf0($('.mat-aantal', el).value);
+      mats[i].opmerking = $('.mat-opm', el).value.trim();
+    });
+  }
+  function matTekenen() {
+    if (!MATERIALEN) return;
+    $('#mat-lijst').innerHTML = mats.map((m, i) => `
+      <div class="mat-regel" data-i="${i}">
+        <div class="mat-rij">
+          <input class="mat-naam" list="art-lijst" value="${esc(m.naam)}" placeholder="Artikel" autocomplete="off" data-slot>
+          <input class="mat-aantal" inputmode="decimal" value="${getalVeld(m.aantal)}" placeholder="Aantal" data-slot>
+          <span class="mat-eenheid">${esc(artikelVan(m.naam)?.eenheid || m.eenheid || '')}</span>
+          <button type="button" class="mat-weg" data-weg="${i}" aria-label="Verwijderen" data-slot>×</button>
+        </div>
+        <input class="mat-opm" value="${esc(m.opmerking || '')}" placeholder="Opmerking (bv. RAL-kleur), optioneel" autocomplete="off" data-slot>
+      </div>`).join('');
+    $$('[data-weg]', form).forEach(b => b.onclick = () => { matLezen(); mats.splice(+b.dataset.weg, 1); matTekenen(); });
+    $$('.mat-naam', form).forEach(inp => inp.addEventListener('change', () => {
+      const a = artikelVan(inp.value);
+      inp.closest('.mat-regel').querySelector('.mat-eenheid').textContent = a?.eenheid || '';
+    }));
+    zetSlot();
+  }
+  if (MATERIALEN) {
+    $('#mat-plus').onclick = () => {
+      matLezen(); mats.push({ naam: '', aantal: 0, opmerking: '' }); matTekenen();
+      const l = $$('.mat-naam', form); l[l.length - 1].focus();
+    };
+    matTekenen();
+  }
+
   // Werfadres: suggesties per klant + navigatieknoppen
   const aangeraakt = new Set();
   ['werfadres', 'km', 'verplaatsing'].forEach(n => form.elements[n].addEventListener('input', () => aangeraakt.add(n)));
@@ -781,6 +825,7 @@ function toonRegForm(id, presetKlant) {
       werfadres: el.werfadres.value.trim(),
       km: getalOf0(el.km.value),
       verplaatsing: getalOf0(el.verplaatsing.value),
+      ...(MATERIALEN ? { materialen: [] } : {}),
       status,
       factuurnummer: status === 'niet_gefactureerd' ? '' : el.factuurnummer.value.trim(),
       factuurdatum: status === 'niet_gefactureerd' ? '' : el.factuurdatum.value,
@@ -792,6 +837,18 @@ function toonRegForm(id, presetKlant) {
     if (netto(nieuw) <= 0) return toonFout('De pauze is langer dan de gewerkte tijd.');
     if (!offerte) return toonFout('Geef aan of de uren binnen de offerte vallen.');
     if (offerte === 'nee' && !nieuw.omschrijving) return toonFout('Omschrijf de werkzaamheden buiten offerte. Dit is de basis voor de facturatie.');
+    if (MATERIALEN) {
+      matLezen();
+      const ingevuld = mats.filter(m => m.naam || m.aantal);
+      const zonderAantal = ingevuld.find(m => m.naam && !m.aantal);
+      if (zonderAantal) return toonFout(`Vul het aantal in voor "${zonderAantal.naam}".`);
+      if (ingevuld.find(m => !m.naam)) return toonFout('Kies een artikel voor elk ingevuld aantal.');
+      nieuw.materialen = ingevuld.map(m => {
+        let a = artikelVan(m.naam);
+        if (!a) { a = { id: nieuwId(), naam: m.naam, eenheid: '', prijs: 0 }; artikellijst().push(a); toast(`"${m.naam}" toegevoegd aan de artikellijst`); }
+        return { naam: a.naam, aantal: m.aantal, eenheid: a.eenheid || '', prijs: a.prijs || 0, opmerking: m.opmerking };
+      });
+    }
 
     const overlap = overlappingen({ ...nieuw, id: bestaand?.id });
     if (overlap.length) {
@@ -959,12 +1016,14 @@ function backupNodig() {
 function csvInhoud(regs) {
   const kop = ['Datum', 'Klant', 'Startuur', 'Einduur', 'Pauze', 'Netto (u:mm)', 'Netto (uren)', 'Binnen offerte',
     'Omschrijving', 'Opmerkingen', 'Werfadres', 'Kilometers', 'Verplaatsingskost (EUR)',
+    ...(MATERIALEN ? ['Materialen'] : []),
     'Facturatiestatus', 'Factuurnummer', 'Factuurdatum', 'Betaaldatum'];
   const rijen = [...regs].sort((a, b) => a.datum.localeCompare(b.datum) || a.start - b.start).map(r => [
     fmtDatum(r.datum), klantNaam(r.klantId), minNaarTijd(r.start), minNaarTijd(r.einde), fmtUren(r.pauze),
     fmtUren(netto(r)), (netto(r) / 60).toFixed(2).replace('.', ','), r.binnenOfferte ? 'Ja' : 'Nee',
     r.omschrijving, r.opmerkingen, r.werfadres || '', r.km ? String(r.km).replace('.', ',') : '',
     r.verplaatsing ? r.verplaatsing.toFixed(2).replace('.', ',') : '',
+    ...(MATERIALEN ? [(r.materialen || []).map(m => `${m.naam} ${fmtAantal(m.aantal, m.eenheid)}${m.opmerking ? ' (' + m.opmerking + ')' : ''}`).join('; ')] : []),
     STATUS_LABEL[r.status], r.factuurnummer, fmtDatum(r.factuurdatum), fmtDatum(r.betaaldatum),
   ]);
   return '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n');
@@ -1076,7 +1135,9 @@ function toonInstellingen() {
       <h3 style="margin:0 0 4px">Export naar Excel</h3>
       <p class="zacht klein" style="margin:0 0 14px">Alle registraties als CSV-bestand (opent rechtstreeks in Excel).</p>
       <button class="knop vol" id="csv-all">Alle registraties exporteren</button>
+      ${MATERIALEN ? '<button class="knop vol" id="csv-mat" style="margin-top:10px">Alle materialen exporteren</button>' : ''}
     </section>
+    ${MATERIALEN ? artikellijstBlok() : ''}
     <section class="kaart">
       <h3 style="margin:0 0 4px">Account</h3>
       <p class="zacht klein" style="margin:0 0 14px">Ingelogd als <b>${esc(slotLaden()?.naam || '')}</b>.</p>
@@ -1118,6 +1179,7 @@ function toonInstellingen() {
   $('#slot-min').onchange = e => { const sl = slotLaden(); sl.minuten = +e.target.value; slotBewaren(sl); toast('Opgeslagen'); };
   $('#ww-wijzig').onclick = toonWachtwoordWijzigen;
   $('#nu-slot').onclick = vergrendelen;
+  if (MATERIALEN) bindArtikellijst();
   $('#wis').onclick = () => {
     if (!confirm('ALLE klanten en registraties wissen? Dit kan niet ongedaan gemaakt worden.')) return;
     if (prompt('Typ WISSEN om te bevestigen') !== 'WISSEN') return;
@@ -1150,6 +1212,10 @@ function laadDemo() {
       id: nieuwId(), klantId: kl.id, datum: isoDatum(dt), start, einde, pauze: einde - start > 300 ? 30 : 0,
       binnenOfferte: binnen, omschrijving: binnen ? '' : extra[i % extra.length], opmerkingen: '',
       werfadres: kl.adres, km: kl.afstandKm, verplaatsing: kl.verplaatsingskost,
+      ...(MATERIALEN && i % 2 === 0 ? { materialen: [
+        { naam: artikellijst()[i % artikellijst().length].naam, aantal: 2 + (i % 5) * 4, eenheid: artikellijst()[i % artikellijst().length].eenheid, prijs: 0, opmerking: '' },
+        { naam: artikellijst()[(i + 7) % artikellijst().length].naam, aantal: 1 + (i % 3), eenheid: artikellijst()[(i + 7) % artikellijst().length].eenheid, prijs: 0, opmerking: '' },
+      ] } : {}),
       status: leeftijd > 30 ? 'betaald' : leeftijd > 14 ? 'gefactureerd' : 'niet_gefactureerd',
       factuurnummer: leeftijd > 14 ? 'F2026-' + pad(10 + Math.floor(leeftijd / 15)) : '',
       factuurdatum: leeftijd > 14 ? isoDatum(new Date(dt.getFullYear(), dt.getMonth(), dt.getDate() + 3)) : '',
@@ -1575,6 +1641,96 @@ function planningKaart() {
       const dagen = db.planning.filter(i => i.maand === k && (i.status === 'gepland' || i.status === 'bevestigd')).reduce((s, i) => s + (i.dagen || 0), 0);
       return `<a class="stat" href="#/planning" style="border-top-color:var(--accent)"><div class="stat-l">${maandNaam(k).split(' ')[0]}</div><div class="stat-v">${fmtDagen(dagen)}</div><div class="stat-l">van ${werkdagenIn(k)}</div></a>`;
     }).join('')}</div>`;
+}
+
+/* =====================================================================
+   Materialen per registratie (aan/uit per klant via config.js: functies.materialen)
+   ===================================================================== */
+function artikellijst() {
+  if (!Array.isArray(db.artikels)) db.artikels = [];
+  if (!db.artikels.length && (APP.artikels || []).length && !db.instellingen.artikelsGevuld) {
+    db.artikels = APP.artikels.map(a => typeof a === 'string' ? { id: nieuwId(), naam: a, eenheid: '', prijs: 0 } : { id: nieuwId(), prijs: 0, eenheid: '', ...a });
+    db.instellingen.artikelsGevuld = true;
+    bewaar();
+  }
+  return db.artikels;
+}
+const artikelVan = naam => { const n = String(naam || '').trim().toLowerCase(); return n ? artikellijst().find(a => a.naam.toLowerCase() === n) : null; };
+const fmtAantal = (a, e) => a.toLocaleString('nl-BE', { maximumFractionDigits: 2 }) + (e ? ' ' + e : '');
+
+function materiaalTotalen(regs) {
+  const per = {};
+  for (const r of regs) for (const m of r.materialen || []) {
+    const key = m.naam.toLowerCase() + '|' + (m.eenheid || '');
+    const t = per[key] ||= { naam: m.naam, eenheid: m.eenheid || '', aantal: 0, bedrag: 0, open: 0, openBedrag: 0 };
+    t.aantal += m.aantal; t.bedrag += m.aantal * (m.prijs || 0);
+    if (r.status === 'niet_gefactureerd') { t.open += m.aantal; t.openBedrag += m.aantal * (m.prijs || 0); }
+  }
+  return Object.values(per).sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
+}
+
+function materiaalBlok(regs) {
+  const tot = materiaalTotalen(regs);
+  if (!tot.length) return '';
+  const metPrijs = tot.some(t => t.bedrag);
+  return `<section class="kaart">
+    <h3 style="margin:0 0 4px">🧱 Materialen</h3>
+    <p class="zacht klein" style="margin:0 0 8px">Totaal gebruikt bij deze klant, en hoeveel daarvan nog te factureren is.</p>
+    <table class="mat-tabel"><thead><tr><th>Artikel</th><th>Totaal</th><th>Te factureren</th></tr></thead><tbody>
+      ${tot.map(t => `<tr><td>${esc(t.naam)}</td><td>${fmtAantal(t.aantal, t.eenheid)}${metPrijs && t.bedrag ? `<br><span class="zacht">${fmtEuro(t.bedrag)}</span>` : ''}</td>
+        <td>${t.open ? fmtAantal(t.open, t.eenheid) : '–'}${metPrijs && t.openBedrag ? `<br><span class="zacht">${fmtEuro(t.openBedrag)}</span>` : ''}</td></tr>`).join('')}
+    </tbody>${metPrijs ? `<tfoot><tr><td>Totaal</td><td>${fmtEuro(tot.reduce((s, t) => s + t.bedrag, 0))}</td><td>${fmtEuro(tot.reduce((s, t) => s + t.openBedrag, 0))}</td></tr></tfoot>` : ''}</table>
+  </section>`;
+}
+
+function artikellijstBlok() {
+  const lijst = [...artikellijst()].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
+  return `<section class="kaart">
+    <h3 style="margin:0 0 4px">🧱 Artikellijst</h3>
+    <p class="zacht klein" style="margin:0 0 10px">Artikels om te kiezen bij Materialen. Eenheid en prijs zijn optioneel; wijzigingen gelden voor nieuwe registraties.</p>
+    <div class="art-tabel">
+      <div class="art-rij art-kop"><span>Artikel</span><span>Eenheid</span><span>Prijs (€)</span><span></span></div>
+      ${lijst.map(a => `<div class="art-rij" data-art="${a.id}">
+        <input class="art-naam" value="${esc(a.naam)}" aria-label="Artikel">
+        <input class="art-eenheid" value="${esc(a.eenheid || '')}" placeholder="m²" aria-label="Eenheid">
+        <input class="art-prijs" inputmode="decimal" value="${getalVeld(a.prijs)}" placeholder="–" aria-label="Prijs">
+        <button type="button" class="mat-weg" data-art-weg="${a.id}" aria-label="Verwijderen">×</button>
+      </div>`).join('')}
+    </div>
+    <button class="knop vol" id="art-nieuw" style="margin-top:10px">+ Artikel toevoegen</button>
+  </section>`;
+}
+
+function bindArtikellijst() {
+  $$('[data-art]').forEach(rij => rij.addEventListener('change', () => {
+    const a = artikellijst().find(x => x.id === rij.dataset.art);
+    const naam = $('.art-naam', rij).value.trim();
+    if (!naam) { toast('Een artikel heeft een naam nodig'); $('.art-naam', rij).value = a.naam; return; }
+    Object.assign(a, { naam, eenheid: $('.art-eenheid', rij).value.trim(), prijs: getalOf0($('.art-prijs', rij).value) });
+    bewaar(); toast('Artikel opgeslagen');
+  }));
+  $$('[data-art-weg]').forEach(b => b.onclick = () => {
+    const a = artikellijst().find(x => x.id === b.dataset.artWeg);
+    if (!confirm(`"${a.naam}" uit de artikellijst verwijderen? Bestaande registraties blijven ongewijzigd.`)) return;
+    db.artikels = artikellijst().filter(x => x !== a); bewaar(); toonInstellingen();
+  });
+  $('#art-nieuw').onclick = () => {
+    const naam = (prompt('Naam van het nieuwe artikel:') || '').trim();
+    if (!naam) return;
+    if (artikelVan(naam)) { toast('Dit artikel bestaat al'); return; }
+    artikellijst().push({ id: nieuwId(), naam, eenheid: '', prijs: 0 }); bewaar(); toonInstellingen();
+  };
+  if ($('#csv-mat')) $('#csv-mat').onclick = () => {
+    const kop = ['Datum', 'Klant', 'Werfadres', 'Artikel', 'Aantal', 'Eenheid', 'Prijs (EUR)', 'Totaal (EUR)', 'Opmerking', 'Facturatiestatus'];
+    const rijen = [];
+    for (const r of [...db.registraties].sort((a, b) => a.datum.localeCompare(b.datum)))
+      for (const m of r.materialen || []) rijen.push([fmtDatum(r.datum), klantNaam(r.klantId), r.werfadres || '', m.naam,
+        String(m.aantal).replace('.', ','), m.eenheid, m.prijs ? m.prijs.toFixed(2).replace('.', ',') : '',
+        m.prijs ? (m.prijs * m.aantal).toFixed(2).replace('.', ',') : '', m.opmerking, STATUS_LABEL[r.status]]);
+    if (!rijen.length) { toast('Nog geen materialen geregistreerd'); return; }
+    download(`${APP.slug}-materialen-${vandaag()}.csv`, '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
+    toast('CSV-bestand aangemaakt');
+  };
 }
 
 /* ---------------- Start ---------------- */
