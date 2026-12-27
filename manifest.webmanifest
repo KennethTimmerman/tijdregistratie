@@ -1,6 +1,6 @@
 {
-  "name": "Tijdregistratie KT",
-  "short_name": "Tijdregistratie",
+  "name": "Algemene elektriciteitswerken Kenneth Timmerman",
+  "short_name": "KT Elektriciteit",
   "description": "Urenregistratie en facturatieopvolging per klant",
   "lang": "nl-BE",
   "start_url": "./",
@@ -10,9 +10,29 @@
   "background_color": "#ffffff",
   "theme_color": "#111111",
   "icons": [
-    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
-    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
   ]
 }
