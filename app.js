@@ -1,13 +1,17 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.13
+   Tijdregistratie – v0.14 (naam, logo en opslag per klant: zie config.js)
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
    ===================================================================== */
 
 /* ---------------- Opslag ---------------- */
-const SLEUTEL = 'tijdregistratie.v1';
+const APP = Object.assign({ naam: 'Tijdregistratie', kort: 'Tijdregistratie', slug: 'tijdregistratie', opslag: 'tijdregistratie',
+  demoWerk: ['Extra werk', 'Herstelling', 'Spoedinterventie'] }, self.APP || {});
+const VERSIE = 'v0.14';
+const SLEUTEL = APP.opslag + '.v1';
+if (APP.accent2) document.documentElement.style.setProperty('--accent-2', APP.accent2);
 
 const STATUSSEN = ['niet_gefactureerd', 'gefactureerd', 'betaald'];
 const STATUS_LABEL = { niet_gefactureerd: 'Niet gefactureerd', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
@@ -281,7 +285,7 @@ function terug(reserve = '#/dashboard') {
 
 function kader({ titel, tab = '', terugKnop = false, fab = false, fabKlant = '' }) {
   $('#title').textContent = titel;
-  document.title = titel + ' – Tijdregistratie';
+  document.title = titel + ' – ' + APP.kort;
   $('#back').hidden = !terugKnop;
   $('#logo').hidden = terugKnop;
   $('#fab').hidden = !fab;
@@ -977,11 +981,11 @@ async function verstuurBackup() {
   const datum = vandaag();
   const jsonTekst = JSON.stringify(db, null, 2);
   const csvTekst = csvInhoud(db.registraties);
-  const naamJson = `tijdregistratie-backup-${datum}`;
-  const naamCsv = `tijdregistratie-uren-${datum}.csv`;
+  const naamJson = `${APP.slug}-backup-${datum}`;
+  const naamCsv = `${APP.slug}-uren-${datum}.csv`;
   const t = totalen(db.registraties);
-  const onderwerp = `Back-up Tijdregistratie ${fmtDatum(datum)}`;
-  const tekst = `Back-up Tijdregistratie van ${fmtDatum(datum)}\n` +
+  const onderwerp = `Back-up ${APP.naam} ${fmtDatum(datum)}`;
+  const tekst = `Back-up ${APP.naam} van ${fmtDatum(datum)}\n` +
     `${db.klanten.length} klanten, ${db.registraties.length} registraties, ${fmtDec(t.totaal)} in totaal.\n` +
     `Nog te factureren: ${fmtDec(t.niet_gefactureerd)}.\n\n` +
     `Terugzetten: open de app > Instellingen > Back-up terugzetten en kies het back-upbestand (.txt of .json).`;
@@ -1091,12 +1095,12 @@ function toonInstellingen() {
       <button class="knop vol" id="demo">Voorbeeldgegevens toevoegen</button>
       <button class="knop gevaar vol" id="wis" style="margin-top:10px">Alle gegevens wissen</button>
     </section>
-    <p class="zacht klein" style="text-align:center">Tijdregistratie – v0.13</p>
+    <p class="zacht klein" style="text-align:center">${esc(APP.naam)} – ${VERSIE}</p>
   `;
   $('#bk-mail').onclick = async () => { if (await verstuurBackup()) toonInstellingen(); };
   $('#bk-exp').onclick = () => {
     db.instellingen.laatsteBackup = nu(); bewaar();
-    download(`tijdregistratie-backup-${vandaag()}.json`, JSON.stringify(db, null, 2), 'application/json');
+    download(`${APP.slug}-backup-${vandaag()}.json`, JSON.stringify(db, null, 2), 'application/json');
     toonInstellingen();
   };
   $('#bk-imp').onchange = async e => {
@@ -1131,7 +1135,7 @@ function laadDemo() {
     k('Gemeente Voorbeeld', 'BE0207654333', 'Dienst Patrimonium', 'patrimonium@voorbeeld.be', '+32 3 123 45 67', 'Marktplein 1, 9300 Aalst', 52, 0, 'Raamcontract onderhoud.'),
   ];
   db.klanten.push(...klanten);
-  const extra = ['Extra stopcontacten keuken', 'Herstelling na waterschade', 'Bijkomende verlichting buiten', 'Spoedinterventie'];
+  const extra = APP.demoWerk;
   const d = new Date();
   let i = 0;
   for (let dag = 45; dag >= 0; dag--) {
@@ -1164,7 +1168,7 @@ function laadDemo() {
    (PBKDF2-SHA256). Er is geen server: wachtwoord vergeten = gegevens
    wissen en een back-up terugzetten.
    ===================================================================== */
-const SLOT_SLEUTEL = 'tijdregistratie.slot';
+const SLOT_SLEUTEL = APP.opslag + '.slot';
 const SLOT_MINUTEN = [1, 5, 15, 60];
 let ontgrendeld = false;
 let verborgenSinds = null;
@@ -1190,7 +1194,7 @@ async function hashWachtwoord(ww, zout) {
 function slotScherm(inhoud) {
   const el = $('#slot-scherm');
   el.innerHTML = `<div class="slot-in">
-      <img src="icons/icon-512.png" alt="KT" class="slot-logo">
+      <img src="icons/icon-512.png" alt="${esc(APP.naam)}" class="slot-logo">
       ${inhoud}
     </div>`;
   el.hidden = false;
