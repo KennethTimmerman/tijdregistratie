@@ -5,7 +5,7 @@
    De naam van de cache komt uit config.js, zodat meerdere klant-apps
    op hetzelfde domein elkaars cache niet wissen. */
 importScripts('config.js');
-const VERSIE = '15';
+const VERSIE = '16';
 const CACHE = self.APP.cache + VERSIE;
 const BESTANDEN = [
   './', 'index.html', 'style.css', 'config.js', 'app.js', 'manifest.webmanifest',

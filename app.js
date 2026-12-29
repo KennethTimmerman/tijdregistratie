@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.15 (naam, logo en opslag per klant: zie config.js)
+   Tijdregistratie – v0.16 (naam, logo en opslag per klant: zie config.js)
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -9,7 +9,7 @@
 /* ---------------- Opslag ---------------- */
 const APP = Object.assign({ naam: 'Tijdregistratie', kort: 'Tijdregistratie', slug: 'tijdregistratie', opslag: 'tijdregistratie',
   demoWerk: ['Extra werk', 'Herstelling', 'Spoedinterventie'] }, self.APP || {});
-const VERSIE = 'v0.15';
+const VERSIE = 'v0.16';
 const MATERIALEN = !!(APP.functies && APP.functies.materialen);
 const SLEUTEL = APP.opslag + '.v1';
 if (APP.accent2) document.documentElement.style.setProperty('--accent-2', APP.accent2);
@@ -1528,6 +1528,9 @@ const PLAN_STATUS = { idee: 'Idee', gepland: 'Gepland', bevestigd: 'Bevestigd', 
 const maandKey = d => d.getFullYear() + '-' + pad(d.getMonth() + 1);
 const maandNaam = key => { const [y, m] = key.split('-').map(Number); const t = new Date(y, m - 1, 1).toLocaleDateString('nl-BE', { month: 'long', year: 'numeric' }); return t.charAt(0).toUpperCase() + t.slice(1); };
 function werkdagenIn(key) { const [y, m] = key.split('-').map(Number); let n = 0; for (let d = new Date(y, m - 1, 1); d.getMonth() === m - 1; d.setDate(d.getDate() + 1)) if (d.getDay() % 6) n++; return n; }
+function werkdagenTussen(van, tot) { let n = 0; for (let d = new Date(van + 'T12:00'), e = new Date(tot + 'T12:00'); d <= e; d.setDate(d.getDate() + 1)) if (d.getDay() % 6) n++; return n; }
+const fmtKortDatum = s => new Date(s + 'T12:00').toLocaleDateString('nl-BE', { weekday: 'short', day: 'numeric', month: 'short' });
+const fmtPeriode = i => !i.van ? '' : (!i.tot || i.tot === i.van) ? fmtKortDatum(i.van) : fmtKortDatum(i.van) + ' – ' + fmtKortDatum(i.tot);
 const fmtDagen = d => d.toLocaleString('nl-BE', { maximumFractionDigits: 1 }) + (d === 1 ? ' dag' : ' dagen');
 
 function toonPlanning() {
@@ -1546,7 +1549,7 @@ function toonPlanning() {
       <button class="chip ${p.verleden ? 'aan' : ''}" id="plan-verleden">Ook voorbije maanden</button>
     </div>
     ${maanden.map(key => {
-      const items = db.planning.filter(i => i.maand === key).sort((a, b) => a.titel.localeCompare(b.titel, 'nl'));
+      const items = db.planning.filter(i => i.maand === key).sort((a, b) => (a.van || '9999').localeCompare(b.van || '9999') || a.titel.localeCompare(b.titel, 'nl'));
       const actief = items.filter(i => i.status !== 'afgerond' && i.status !== 'idee');
       const dagen = actief.reduce((s, i) => s + (i.dagen || 0), 0);
       const wd = werkdagenIn(key);
@@ -1561,7 +1564,7 @@ function toonPlanning() {
           return `<div class="plan-item st-${i.status}" data-plan="${i.id}">
             <div class="item-hoofd">
               <div class="item-titel">${esc(i.titel)}</div>
-              <div class="item-sub">${[k ? esc(k.naam) : '', i.notitie ? esc(i.notitie) : '', gepresteerd ? `al ${fmtUren(gepresteerd)} gepresteerd` : ''].filter(Boolean).join(' · ') || '&nbsp;'}</div>
+              <div class="item-sub">${[i.van ? `<b>${fmtPeriode(i)}</b>` : '', k ? esc(k.naam) : '', i.notitie ? esc(i.notitie) : '', gepresteerd ? `al ${fmtUren(gepresteerd)} gepresteerd` : ''].filter(Boolean).join(' · ') || '&nbsp;'}</div>
             </div>
             <div class="item-rechts"><span class="uren">${i.dagen ? fmtDagen(i.dagen) : '–'}</span><span class="label plan-${i.status}">${PLAN_STATUS[i.status]}</span></div>
           </div>`;
@@ -1577,16 +1580,16 @@ function toonPlanning() {
   $$('.plan-nieuw').forEach(b => b.onclick = () => planForm(null, b.dataset.maand));
   $$('[data-plan]').forEach(el => el.onclick = () => planForm(db.planning.find(i => i.id === el.dataset.plan)));
   if ($('#plan-csv')) $('#plan-csv').onclick = () => {
-    const kop = ['Maand', 'Project', 'Klant', 'Geschatte dagen', 'Status', 'Notitie'];
-    const rijen = [...db.planning].sort((a, b) => a.maand.localeCompare(b.maand)).map(i =>
-      [maandNaam(i.maand), i.titel, i.klantId ? klantNaam(i.klantId) : '', i.dagen ? String(i.dagen).replace('.', ',') : '', PLAN_STATUS[i.status], i.notitie]);
+    const kop = ['Maand', 'Van', 'Tot', 'Project', 'Klant', 'Geschatte dagen', 'Status', 'Notitie'];
+    const rijen = [...db.planning].sort((a, b) => a.maand.localeCompare(b.maand) || (a.van || '9999').localeCompare(b.van || '9999')).map(i =>
+      [maandNaam(i.maand), i.van ? fmtDatum(i.van) : '', i.tot ? fmtDatum(i.tot) : (i.van ? fmtDatum(i.van) : ''), i.titel, i.klantId ? klantNaam(i.klantId) : '', i.dagen ? String(i.dagen).replace('.', ',') : '', PLAN_STATUS[i.status], i.notitie]);
     download(`planning-${vandaag()}.csv`, '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
     toast('CSV-bestand aangemaakt');
   };
 }
 
 function planForm(item, maand) {
-  const i = item || { maand, klantId: '', titel: '', dagen: 0, status: 'gepland', notitie: '' };
+  const i = item || { maand, van: '', tot: '', klantId: '', titel: '', dagen: 0, status: 'gepland', notitie: '' };
   const klanten = actieveKlanten();
   if (i.klantId && !klanten.some(k => k.id === i.klantId) && klantVan(i.klantId)) klanten.unshift(klantVan(i.klantId));
   const m = $('#modal');
@@ -1598,6 +1601,11 @@ function planForm(item, maand) {
           <label>Maand<input name="maand" type="month" value="${i.maand}"></label>
           <label>Geschatte dagen<input name="dagen" inputmode="decimal" value="${getalVeld(i.dagen)}" placeholder="bv. 5"></label>
         </div>
+        <div class="rij2">
+          <label>Van (dag)<input name="van" type="date" value="${i.van || ''}"></label>
+          <label>Tot (dag)<input name="tot" type="date" value="${i.tot || ''}"></label>
+        </div>
+        <p class="zacht klein" style="margin:-4px 0 0">Dagen zijn optioneel. Kies je een dag, dan past de maand zich aan en worden de werkdagen (ma–vr) geteld.</p>
         <label>Klant<select name="klantId"><option value="">— (nog) geen klant —</option>
           ${klanten.map(k => `<option value="${k.id}" ${k.id === i.klantId ? 'selected' : ''}>${esc(k.naam)}</option>`).join('')}</select></label>
         <div class="veld">Status<div class="seg">
@@ -1614,6 +1622,16 @@ function planForm(item, maand) {
   m.hidden = false;
   m.onclick = e => { if (e.target === m) sluitModal(); };
   $('[data-annuleer]', m).onclick = sluitModal;
+  { const f = $('#pf').elements; let auto = !getalOf0(f.dagen.value);
+    f.dagen.oninput = () => { auto = !f.dagen.value.trim(); };
+    const bij = () => {
+      if (f.van.value) f.maand.value = f.van.value.slice(0, 7);
+      if (f.van.value && f.tot.value && f.tot.value < f.van.value) f.tot.value = f.van.value;
+      if (auto && f.van.value) f.dagen.value = getalVeld(werkdagenTussen(f.van.value, f.tot.value || f.van.value));
+    };
+    f.van.onchange = () => { f.tot.min = f.van.value; bij(); };
+    f.tot.onchange = () => { if (!f.van.value) f.van.value = f.tot.value; bij(); };
+  }
   if ($('#pf-weg')) $('#pf-weg').onclick = () => {
     if (!confirm(`Project "${i.titel}" uit de planning verwijderen?`)) return;
     db.planning = db.planning.filter(x => x.id !== item.id); bewaar(); sluitModal(); toast('Verwijderd'); toonPlanning();
@@ -1624,7 +1642,9 @@ function planForm(item, maand) {
     const fout = t => { const el = $('#pf-fout'); el.textContent = t; el.hidden = false; };
     if (!f.titel.value.trim()) return fout('Vul een project of omschrijving in.');
     if (!/^\d{4}-\d{2}$/.test(f.maand.value)) return fout('Kies een maand.');
-    const nieuw = { maand: f.maand.value, titel: f.titel.value.trim(), dagen: getalOf0(f.dagen.value), klantId: f.klantId.value,
+    const van = f.van.value || f.tot.value, tot = f.tot.value || f.van.value;
+    if (van && tot < van) return fout('De einddag ligt vóór de begindag.');
+    const nieuw = { maand: van ? van.slice(0, 7) : f.maand.value, van, tot: tot === van ? '' : tot, titel: f.titel.value.trim(), dagen: getalOf0(f.dagen.value), klantId: f.klantId.value,
       status: f.status.value || 'gepland', notitie: f.notitie.value.trim(), gewijzigdOp: nu() };
     if (item) Object.assign(item, nieuw);
     else db.planning.push({ id: nieuwId(), aangemaaktOp: nu(), ...nieuw });
