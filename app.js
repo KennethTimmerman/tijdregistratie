@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.16 (naam, logo en opslag per klant: zie config.js)
+   Tijdregistratie – v0.17 (naam, logo en opslag per klant: zie config.js)
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -9,7 +9,7 @@
 /* ---------------- Opslag ---------------- */
 const APP = Object.assign({ naam: 'Tijdregistratie', kort: 'Tijdregistratie', slug: 'tijdregistratie', opslag: 'tijdregistratie',
   demoWerk: ['Extra werk', 'Herstelling', 'Spoedinterventie'] }, self.APP || {});
-const VERSIE = 'v0.16';
+const VERSIE = 'v0.17';
 const MATERIALEN = !!(APP.functies && APP.functies.materialen);
 const SLEUTEL = APP.opslag + '.v1';
 if (APP.accent2) document.documentElement.style.setProperty('--accent-2', APP.accent2);
@@ -18,7 +18,7 @@ const STATUSSEN = ['niet_gefactureerd', 'gefactureerd', 'betaald'];
 const STATUS_LABEL = { niet_gefactureerd: 'Niet gefactureerd', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
 const STATUS_KORT = { niet_gefactureerd: 'Te factureren', gefactureerd: 'Gefactureerd', betaald: 'Betaald' };
 
-function legeDb() { return { versie: 1, klanten: [], registraties: [], planning: [], artikels: [], kluis: null, instellingen: {} }; }
+function legeDb() { return { versie: 1, klanten: [], registraties: [], planning: [], dagplanning: [], artikels: [], kluis: null, instellingen: {} }; }
 
 const Opslag = {
   laad() {
@@ -311,7 +311,7 @@ function route() {
     uren: toonUren,
     registratie: () => toonRegForm(a === 'nieuw' ? null : a, b),
     facturatie: toonFacturatie,
-    planning: toonPlanning,
+    planning: () => { if (a === 'dag') { ui.plan = { aantal: 6, verleden: false, ...(ui.plan || {}), modus: 'week', week: 0 }; } toonPlanning(); },
     instellingen: toonInstellingen,
   };
   sluitModal();
@@ -357,6 +357,7 @@ function toonDashboard() {
         <div class="item-rechts"><span class="uren">${fmtUren(k.t.totaal)}</span></div>
       </a>`).join('')}</div>`
       : `<div class="kaart leeg">Geen registraties in deze periode.</div>`}
+    ${vandaagGepland()}
     ${planningKaart()}
     <div class="sectie-titel"><span>Laatste registraties</span><a href="#/uren">Alles bekijken</a></div>
     ${db.registraties.length
@@ -652,6 +653,7 @@ function toonRegForm(id, presetKlant) {
     werfadres: klantVan(standaardKlant)?.adres || '',
     km: klantVan(standaardKlant)?.afstandKm || 0, verplaatsing: klantVan(standaardKlant)?.verplaatsingskost || 0,
   };
+  if (!bestaand && ui.regPreset) { Object.assign(r, ui.regPreset); ui.regPreset = null; }
   kader({ titel: bestaand ? 'Registratie bewerken' : 'Nieuwe registratie', tab: 'uren', terugKnop: true });
 
   const klanten = actieveKlanten();
@@ -1528,14 +1530,21 @@ const PLAN_STATUS = { idee: 'Idee', gepland: 'Gepland', bevestigd: 'Bevestigd', 
 const maandKey = d => d.getFullYear() + '-' + pad(d.getMonth() + 1);
 const maandNaam = key => { const [y, m] = key.split('-').map(Number); const t = new Date(y, m - 1, 1).toLocaleDateString('nl-BE', { month: 'long', year: 'numeric' }); return t.charAt(0).toUpperCase() + t.slice(1); };
 function werkdagenIn(key) { const [y, m] = key.split('-').map(Number); let n = 0; for (let d = new Date(y, m - 1, 1); d.getMonth() === m - 1; d.setDate(d.getDate() + 1)) if (d.getDay() % 6) n++; return n; }
-function werkdagenTussen(van, tot) { let n = 0; for (let d = new Date(van + 'T12:00'), e = new Date(tot + 'T12:00'); d <= e; d.setDate(d.getDate() + 1)) if (d.getDay() % 6) n++; return n; }
-const fmtKortDatum = s => new Date(s + 'T12:00').toLocaleDateString('nl-BE', { weekday: 'short', day: 'numeric', month: 'short' });
-const fmtPeriode = i => !i.van ? '' : (!i.tot || i.tot === i.van) ? fmtKortDatum(i.van) : fmtKortDatum(i.van) + ' – ' + fmtKortDatum(i.tot);
 const fmtDagen = d => d.toLocaleString('nl-BE', { maximumFractionDigits: 1 }) + (d === 1 ? ' dag' : ' dagen');
 
+const planWissel = modus => `<div class="seg" style="margin:0 0 10px">
+      <label><input type="radio" name="planmodus" value="maand" ${modus === 'maand' ? 'checked' : ''}><span>Grove planning</span></label>
+      <label><input type="radio" name="planmodus" value="week" ${modus === 'week' ? 'checked' : ''}><span>Dagplanning</span></label>
+    </div>`;
+function bindPlanWissel() {
+  $$('[name=planmodus]').forEach(r => r.onchange = () => { ui.plan.modus = r.value; toonPlanning(); });
+}
+
 function toonPlanning() {
-  kader({ titel: 'Planning', tab: 'planning' });
   ui.plan ||= { aantal: 6, verleden: false };
+  ui.plan.modus ||= 'maand';
+  if (ui.plan.modus === 'week') return toonDagplanning();
+  kader({ titel: 'Planning', tab: 'planning' });
   const p = ui.plan;
   const nuKey = maandKey(new Date());
   const maanden = [];
@@ -1544,12 +1553,13 @@ function toonPlanning() {
   maanden.sort();
 
   view.innerHTML = `
+    ${planWissel('maand')}
     <div class="chips">
       ${[[6, '6 maanden'], [12, '12 maanden']].map(([n, l]) => `<button class="chip ${p.aantal === n ? 'aan' : ''}" data-aantal="${n}">${l}</button>`).join('')}
       <button class="chip ${p.verleden ? 'aan' : ''}" id="plan-verleden">Ook voorbije maanden</button>
     </div>
     ${maanden.map(key => {
-      const items = db.planning.filter(i => i.maand === key).sort((a, b) => (a.van || '9999').localeCompare(b.van || '9999') || a.titel.localeCompare(b.titel, 'nl'));
+      const items = db.planning.filter(i => i.maand === key).sort((a, b) => a.titel.localeCompare(b.titel, 'nl'));
       const actief = items.filter(i => i.status !== 'afgerond' && i.status !== 'idee');
       const dagen = actief.reduce((s, i) => s + (i.dagen || 0), 0);
       const wd = werkdagenIn(key);
@@ -1560,11 +1570,12 @@ function toonPlanning() {
         <div class="balk" style="margin:8px 0 10px"><i class="${dagen > wd ? 'buiten' : 'binnen'}" style="width:${pct}%"></i></div>
         ${items.map(i => {
           const k = klantVan(i.klantId);
+          const ingepland = dagplanning().filter(d => d.planId === i.id).length;
           const gepresteerd = i.klantId ? db.registraties.filter(r => r.klantId === i.klantId && r.datum.startsWith(key)).reduce((s, r) => s + netto(r), 0) : 0;
           return `<div class="plan-item st-${i.status}" data-plan="${i.id}">
             <div class="item-hoofd">
               <div class="item-titel">${esc(i.titel)}</div>
-              <div class="item-sub">${[i.van ? `<b>${fmtPeriode(i)}</b>` : '', k ? esc(k.naam) : '', i.notitie ? esc(i.notitie) : '', gepresteerd ? `al ${fmtUren(gepresteerd)} gepresteerd` : ''].filter(Boolean).join(' · ') || '&nbsp;'}</div>
+              <div class="item-sub">${[k ? esc(k.naam) : '', i.notitie ? esc(i.notitie) : '', ingepland ? `${ingepland} ${ingepland === 1 ? 'dag' : 'dagen'} ingepland` : '', gepresteerd ? `al ${fmtUren(gepresteerd)} gepresteerd` : ''].filter(Boolean).join(' · ') || '&nbsp;'}</div>
             </div>
             <div class="item-rechts"><span class="uren">${i.dagen ? fmtDagen(i.dagen) : '–'}</span><span class="label plan-${i.status}">${PLAN_STATUS[i.status]}</span></div>
           </div>`;
@@ -1575,21 +1586,22 @@ function toonPlanning() {
     ${db.planning.length ? `<button class="knop vol" id="plan-csv">Exporteer planning (CSV voor Excel)</button>` : ''}
     <p class="zacht klein" style="text-align:center;margin-top:10px">De balk telt projecten met status Gepland en Bevestigd, in werkdagen (ma–vr).</p>
   `;
+  bindPlanWissel();
   $$('[data-aantal]').forEach(b => b.onclick = () => { p.aantal = +b.dataset.aantal; toonPlanning(); });
   $('#plan-verleden').onclick = () => { p.verleden = !p.verleden; toonPlanning(); };
   $$('.plan-nieuw').forEach(b => b.onclick = () => planForm(null, b.dataset.maand));
   $$('[data-plan]').forEach(el => el.onclick = () => planForm(db.planning.find(i => i.id === el.dataset.plan)));
   if ($('#plan-csv')) $('#plan-csv').onclick = () => {
-    const kop = ['Maand', 'Van', 'Tot', 'Project', 'Klant', 'Geschatte dagen', 'Status', 'Notitie'];
-    const rijen = [...db.planning].sort((a, b) => a.maand.localeCompare(b.maand) || (a.van || '9999').localeCompare(b.van || '9999')).map(i =>
-      [maandNaam(i.maand), i.van ? fmtDatum(i.van) : '', i.tot ? fmtDatum(i.tot) : (i.van ? fmtDatum(i.van) : ''), i.titel, i.klantId ? klantNaam(i.klantId) : '', i.dagen ? String(i.dagen).replace('.', ',') : '', PLAN_STATUS[i.status], i.notitie]);
+    const kop = ['Maand', 'Project', 'Klant', 'Geschatte dagen', 'Status', 'Notitie'];
+    const rijen = [...db.planning].sort((a, b) => a.maand.localeCompare(b.maand)).map(i =>
+      [maandNaam(i.maand), i.titel, i.klantId ? klantNaam(i.klantId) : '', i.dagen ? String(i.dagen).replace('.', ',') : '', PLAN_STATUS[i.status], i.notitie]);
     download(`planning-${vandaag()}.csv`, '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
     toast('CSV-bestand aangemaakt');
   };
 }
 
 function planForm(item, maand) {
-  const i = item || { maand, van: '', tot: '', klantId: '', titel: '', dagen: 0, status: 'gepland', notitie: '' };
+  const i = item || { maand, klantId: '', titel: '', dagen: 0, status: 'gepland', notitie: '' };
   const klanten = actieveKlanten();
   if (i.klantId && !klanten.some(k => k.id === i.klantId) && klantVan(i.klantId)) klanten.unshift(klantVan(i.klantId));
   const m = $('#modal');
@@ -1601,11 +1613,6 @@ function planForm(item, maand) {
           <label>Maand<input name="maand" type="month" value="${i.maand}"></label>
           <label>Geschatte dagen<input name="dagen" inputmode="decimal" value="${getalVeld(i.dagen)}" placeholder="bv. 5"></label>
         </div>
-        <div class="rij2">
-          <label>Van (dag)<input name="van" type="date" value="${i.van || ''}"></label>
-          <label>Tot (dag)<input name="tot" type="date" value="${i.tot || ''}"></label>
-        </div>
-        <p class="zacht klein" style="margin:-4px 0 0">Dagen zijn optioneel. Kies je een dag, dan past de maand zich aan en worden de werkdagen (ma–vr) geteld.</p>
         <label>Klant<select name="klantId"><option value="">— (nog) geen klant —</option>
           ${klanten.map(k => `<option value="${k.id}" ${k.id === i.klantId ? 'selected' : ''}>${esc(k.naam)}</option>`).join('')}</select></label>
         <div class="veld">Status<div class="seg">
@@ -1622,19 +1629,10 @@ function planForm(item, maand) {
   m.hidden = false;
   m.onclick = e => { if (e.target === m) sluitModal(); };
   $('[data-annuleer]', m).onclick = sluitModal;
-  { const f = $('#pf').elements; let auto = !getalOf0(f.dagen.value);
-    f.dagen.oninput = () => { auto = !f.dagen.value.trim(); };
-    const bij = () => {
-      if (f.van.value) f.maand.value = f.van.value.slice(0, 7);
-      if (f.van.value && f.tot.value && f.tot.value < f.van.value) f.tot.value = f.van.value;
-      if (auto && f.van.value) f.dagen.value = getalVeld(werkdagenTussen(f.van.value, f.tot.value || f.van.value));
-    };
-    f.van.onchange = () => { f.tot.min = f.van.value; bij(); };
-    f.tot.onchange = () => { if (!f.van.value) f.van.value = f.tot.value; bij(); };
-  }
   if ($('#pf-weg')) $('#pf-weg').onclick = () => {
     if (!confirm(`Project "${i.titel}" uit de planning verwijderen?`)) return;
-    db.planning = db.planning.filter(x => x.id !== item.id); bewaar(); sluitModal(); toast('Verwijderd'); toonPlanning();
+    db.planning = db.planning.filter(x => x.id !== item.id);
+    dagplanning().forEach(d => { if (d.planId === item.id) d.planId = ''; }); bewaar(); sluitModal(); toast('Verwijderd'); toonPlanning();
   };
   $('#pf').onsubmit = e => {
     e.preventDefault();
@@ -1642,9 +1640,7 @@ function planForm(item, maand) {
     const fout = t => { const el = $('#pf-fout'); el.textContent = t; el.hidden = false; };
     if (!f.titel.value.trim()) return fout('Vul een project of omschrijving in.');
     if (!/^\d{4}-\d{2}$/.test(f.maand.value)) return fout('Kies een maand.');
-    const van = f.van.value || f.tot.value, tot = f.tot.value || f.van.value;
-    if (van && tot < van) return fout('De einddag ligt vóór de begindag.');
-    const nieuw = { maand: van ? van.slice(0, 7) : f.maand.value, van, tot: tot === van ? '' : tot, titel: f.titel.value.trim(), dagen: getalOf0(f.dagen.value), klantId: f.klantId.value,
+    const nieuw = { maand: f.maand.value, titel: f.titel.value.trim(), dagen: getalOf0(f.dagen.value), klantId: f.klantId.value,
       status: f.status.value || 'gepland', notitie: f.notitie.value.trim(), gewijzigdOp: nu() };
     if (item) Object.assign(item, nieuw);
     else db.planning.push({ id: nieuwId(), aangemaaktOp: nu(), ...nieuw });
@@ -1661,6 +1657,186 @@ function planningKaart() {
       const dagen = db.planning.filter(i => i.maand === k && (i.status === 'gepland' || i.status === 'bevestigd')).reduce((s, i) => s + (i.dagen || 0), 0);
       return `<a class="stat" href="#/planning" style="border-top-color:var(--accent)"><div class="stat-l">${maandNaam(k).split(' ')[0]}</div><div class="stat-v">${fmtDagen(dagen)}</div><div class="stat-l">van ${werkdagenIn(k)}</div></a>`;
     }).join('')}</div>`;
+}
+
+/* =====================================================================
+   Dagplanning: per dag welke klus waar, in een weekoverzicht
+   ===================================================================== */
+function dagplanning() { if (!Array.isArray(db.dagplanning)) db.dagplanning = []; return db.dagplanning; }
+const DAGNAMEN = ['Zondag', 'Maandag', 'Dinsdag', 'Woensdag', 'Donderdag', 'Vrijdag', 'Zaterdag'];
+const sorteerDag = (a, b) => (a.start ?? -1) - (b.start ?? -1) || (a.omschrijving || '').localeCompare(b.omschrijving || '', 'nl');
+function maandagVan(d) { const x = new Date(d); x.setHours(12, 0, 0, 0); x.setDate(x.getDate() - (x.getDay() + 6) % 7); return x; }
+const tijdTekst = d => d.start == null ? 'Hele dag' : minNaarTijd(d.start) + (d.einde != null ? '–' + minNaarTijd(d.einde) : '');
+const kortDatum = iso => new Date(iso + 'T12:00').toLocaleDateString('nl-BE', { day: 'numeric', month: 'short' });
+
+function dagItemHtml(d) {
+  const k = klantVan(d.klantId), proj = db.planning.find(p => p.id === d.planId);
+  return `<div class="dag-item" data-dag="${d.id}">
+    <div class="dag-tijd">${tijdTekst(d)}</div>
+    <div class="item-hoofd">
+      <div class="item-titel">${esc(d.omschrijving || (k ? k.naam : 'Klus'))}</div>
+      <div class="item-sub">${[d.omschrijving && k ? esc(k.naam) : '', proj ? '📋 ' + esc(proj.titel) : ''].filter(Boolean).join(' · ') || '&nbsp;'}</div>
+      ${d.werfadres ? `<div class="item-sub">📍 ${esc(d.werfadres)}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function toonDagplanning() {
+  kader({ titel: 'Planning', tab: 'planning' });
+  const p = ui.plan;
+  p.week ??= 0;
+  const ma = maandagVan(new Date()); ma.setDate(ma.getDate() + p.week * 7);
+  const zo = new Date(ma); zo.setDate(zo.getDate() + 6);
+  const vandaagIso = vandaag();
+  const dagen = [...Array(7)].map((_, i) => { const d = new Date(ma); d.setDate(d.getDate() + i); return isoDatum(d); });
+  const titel = ma.getMonth() === zo.getMonth()
+    ? `${ma.getDate()}–${zo.getDate()} ${zo.toLocaleDateString('nl-BE', { month: 'long', year: 'numeric' })}`
+    : `${kortDatum(dagen[0])} – ${kortDatum(dagen[6])} ${zo.getFullYear()}`;
+  const aantal = dagplanning().filter(d => d.datum >= dagen[0] && d.datum <= dagen[6]).length;
+
+  view.innerHTML = `
+    ${planWissel('week')}
+    <div class="week-kop kaart">
+      <button class="knop" id="wk-vorige" aria-label="Vorige week">‹</button>
+      <div class="week-titel"><b>Week ${weekNr(ma)}</b><span class="zacht klein">${titel}</span></div>
+      <button class="knop" id="wk-volgende" aria-label="Volgende week">›</button>
+    </div>
+    ${p.week ? `<button class="chip" id="wk-nu" style="margin:0 0 10px">Naar deze week</button>` : ''}
+    ${dagen.map((iso, i) => {
+      const items = dagplanning().filter(d => d.datum === iso).sort(sorteerDag);
+      const weekend = i >= 5;
+      if (weekend && !items.length) return `<div class="dag-weekend"><span>${DAGNAMEN[(i + 1) % 7]} ${kortDatum(iso)}</span><button class="mini dag-nieuw" data-datum="${iso}">+ Klus</button></div>`;
+      return `<section class="kaart dag-blok ${iso === vandaagIso ? 'huidig' : ''} ${iso < vandaagIso ? 'voorbij' : ''}">
+        <div class="maand-kop"><h3>${DAGNAMEN[(i + 1) % 7]} ${kortDatum(iso)}${iso === vandaagIso ? ' <span class="label binnen">vandaag</span>' : ''}</h3>
+          <button class="mini dag-nieuw" data-datum="${iso}">+ Klus</button></div>
+        ${items.length ? items.map(dagItemHtml).join('') : '<div class="zacht klein" style="padding:4px 0 2px">Niets gepland</div>'}
+      </section>`;
+    }).join('')}
+    ${aantal ? `<button class="knop vol" id="dag-csv">Exporteer deze week (CSV voor Excel)</button>` : ''}
+  `;
+  bindPlanWissel();
+  $('#wk-vorige').onclick = () => { p.week--; toonDagplanning(); };
+  $('#wk-volgende').onclick = () => { p.week++; toonDagplanning(); };
+  if ($('#wk-nu')) $('#wk-nu').onclick = () => { p.week = 0; toonDagplanning(); };
+  $$('.dag-nieuw').forEach(b => b.onclick = () => dagForm(null, b.dataset.datum));
+  $$('[data-dag]').forEach(el => el.onclick = () => dagForm(dagplanning().find(d => d.id === el.dataset.dag)));
+  if ($('#dag-csv')) $('#dag-csv').onclick = () => {
+    const kop = ['Datum', 'Dag', 'Van', 'Tot', 'Klant', 'Omschrijving', 'Werfadres', 'Project (grove planning)', 'Notitie'];
+    const rijen = dagplanning().filter(d => d.datum >= dagen[0] && d.datum <= dagen[6]).sort((a, b) => a.datum.localeCompare(b.datum) || sorteerDag(a, b)).map(d =>
+      [fmtDatum(d.datum), DAGNAMEN[new Date(d.datum + 'T12:00').getDay()], d.start != null ? minNaarTijd(d.start) : '', d.einde != null ? minNaarTijd(d.einde) : '',
+       d.klantId ? klantNaam(d.klantId) : '', d.omschrijving, d.werfadres, db.planning.find(x => x.id === d.planId)?.titel || '', d.notitie]);
+    download(`dagplanning-week${weekNr(ma)}-${dagen[0]}.csv`, '\uFEFF' + [kop, ...rijen].map(r => r.map(csvVeld).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
+    toast('CSV-bestand aangemaakt');
+  };
+}
+
+function projectOpties(datum, gekozen) {
+  const mk = datum.slice(0, 7);
+  const lijst = db.planning.filter(p => p.id === gekozen || (p.maand >= mk.slice(0, 4) + '-01' && p.status !== 'afgerond'))
+    .sort((a, b) => (a.maand === mk ? -1 : 0) - (b.maand === mk ? -1 : 0) || a.maand.localeCompare(b.maand) || a.titel.localeCompare(b.titel, 'nl'));
+  return `<option value="">— geen —</option>` + lijst.map(p => `<option value="${p.id}" ${p.id === gekozen ? 'selected' : ''}>${esc(p.titel)} (${maandNaam(p.maand).split(' ')[0].toLowerCase()})</option>`).join('');
+}
+
+function dagForm(item, datum) {
+  const vorige = item ? null : dagplanning().filter(d => d.datum === datum).sort(sorteerDag).pop();
+  const d = item || { datum, start: vorige?.einde ?? 480, einde: vorige?.einde != null ? Math.min(1440, vorige.einde + 120) : 960, klantId: '', werfadres: '', omschrijving: '', notitie: '', planId: '' };
+  const klanten = actieveKlanten();
+  if (d.klantId && !klanten.some(k => k.id === d.klantId) && klantVan(d.klantId)) klanten.unshift(klantVan(d.klantId));
+  const heleDag = d.start == null;
+  const m = $('#modal');
+  m.innerHTML = `<form class="modal-in" id="df" novalidate>
+      <h3>${item ? 'Klus bewerken' : 'Klus inplannen'}</h3>
+      <div class="form">
+        <label><span class="verplicht">Dag</span><input name="datum" type="date" value="${d.datum}"></label>
+        <label class="vink"><input type="checkbox" name="heledag" ${heleDag ? 'checked' : ''}> Hele dag (geen uren)</label>
+        <div class="rij2" id="df-uren" ${heleDag ? 'hidden' : ''}>
+          <label>Van<select name="start">${tijdOpties(0, 1425, heleDag ? 480 : d.start)}</select></label>
+          <label>Tot<select name="einde">${tijdOpties(15, 1440, heleDag ? 960 : (d.einde ?? 960))}</select></label>
+        </div>
+        <label>Klant<select name="klantId"><option value="">— (nog) geen klant —</option>
+          ${klanten.map(k => `<option value="${k.id}" ${k.id === d.klantId ? 'selected' : ''}>${esc(k.naam)}</option>`).join('')}</select></label>
+        <label>Omschrijving<input name="omschrijving" value="${esc(d.omschrijving)}" placeholder="bv. dakrand plaatsen, offerte opmeten"></label>
+        <label>Werfadres<input name="werfadres" list="df-werf" value="${esc(d.werfadres || '')}" placeholder="Straat nr, postcode gemeente" autocomplete="off"></label>
+        <datalist id="df-werf"></datalist>
+        <div id="df-nav" style="margin:-6px 0 10px"></div>
+        <label>Project uit grove planning<select name="planId">${projectOpties(d.datum, d.planId)}</select></label>
+        <label>Notitie<textarea name="notitie" placeholder="optioneel: materiaal meenemen, contact ter plaatse, ...">${esc(d.notitie)}</textarea></label>
+        <div class="melding fout" id="df-fout" hidden></div>
+      </div>
+      <div class="knoppen">
+        ${item ? '<button type="button" class="knop gevaar" id="df-weg">Verwijderen</button>' : ''}
+        <button type="button" class="knop" data-annuleer>Annuleren</button>
+        <button class="knop primair">Opslaan</button>
+      </div>
+      ${item ? `<div class="knoppen" style="margin-top:8px">
+        <button type="button" class="knop" id="df-kopie">Kopieer naar volgende werkdag</button>
+        ${d.klantId ? '<button type="button" class="knop" id="df-reg">Uren registreren</button>' : ''}
+      </div>` : ''}
+    </form>`;
+  m.hidden = false;
+  m.onclick = e => { if (e.target === m) sluitModal(); };
+  $('[data-annuleer]', m).onclick = sluitModal;
+  const f = $('#df').elements;
+  const werfBij = () => {
+    $('#df-werf').innerHTML = [...new Set([...werfadressenVan(f.klantId.value), ...dagplanning().filter(x => x.klantId === f.klantId.value).map(x => x.werfadres)].filter(Boolean))]
+      .map(a => `<option value="${esc(a)}">`).join('');
+    $('#df-nav').innerHTML = navKnoppen(f.werfadres.value.trim());
+  };
+  werfBij();
+  f.heledag.onchange = () => { $('#df-uren').hidden = f.heledag.checked; };
+  f.werfadres.oninput = () => { $('#df-nav').innerHTML = navKnoppen(f.werfadres.value.trim()); };
+  f.klantId.onchange = () => {
+    const k = klantVan(f.klantId.value);
+    if (k && !f.werfadres.value.trim()) f.werfadres.value = werfadressenVan(k.id)[0] || '';
+    werfBij();
+  };
+  f.planId.onchange = () => {
+    const pr = db.planning.find(x => x.id === f.planId.value);
+    if (pr) {
+      if (pr.klantId && !f.klantId.value && [...f.klantId.options].some(o => o.value === pr.klantId)) { f.klantId.value = pr.klantId; f.klantId.onchange(); }
+      if (!f.omschrijving.value.trim()) f.omschrijving.value = pr.titel;
+    }
+  };
+  f.datum.onchange = () => { if (f.datum.value) { const keuze = f.planId.value; f.planId.innerHTML = projectOpties(f.datum.value, keuze); } };
+  if ($('#df-weg')) $('#df-weg').onclick = () => {
+    if (!confirm('Deze klus uit de dagplanning verwijderen?')) return;
+    db.dagplanning = dagplanning().filter(x => x.id !== item.id); bewaar(); sluitModal(); toast('Verwijderd'); toonDagplanning();
+  };
+  if ($('#df-kopie')) $('#df-kopie').onclick = () => {
+    const x = new Date(item.datum + 'T12:00'); do x.setDate(x.getDate() + 1); while (!(x.getDay() % 6));
+    const nieuw = { ...item, id: nieuwId(), datum: isoDatum(x), aangemaaktOp: nu(), gewijzigdOp: nu() };
+    dagplanning().push(nieuw); bewaar(); sluitModal();
+    ui.plan.week = Math.round((maandagVan(x) - maandagVan(new Date())) / (7 * 864e5));
+    toast(`Gekopieerd naar ${DAGNAMEN[x.getDay()].toLowerCase()} ${kortDatum(nieuw.datum)}`); toonDagplanning();
+  };
+  if ($('#df-reg')) $('#df-reg').onclick = () => {
+    const k = klantVan(item.klantId);
+    ui.regPreset = { datum: item.datum, werfadres: item.werfadres || k?.adres || '',
+      ...(item.start != null ? { start: item.start, einde: item.einde ?? item.start + 60 } : {}),
+      opmerkingen: [item.omschrijving, item.notitie].filter(Boolean).join(' – ') };
+    sluitModal(); navigeer('#/registratie/nieuw/' + item.klantId);
+  };
+  $('#df').onsubmit = e => {
+    e.preventDefault();
+    const fout = t => { const el = $('#df-fout'); el.textContent = t; el.hidden = false; };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(f.datum.value)) return fout('Kies een dag.');
+    if (!f.klantId.value && !f.omschrijving.value.trim()) return fout('Kies een klant of vul een omschrijving in.');
+    const hele = f.heledag.checked, start = +f.start.value, einde = +f.einde.value;
+    if (!hele && einde <= start) return fout('Het einduur moet na het beginuur liggen.');
+    const nieuw = { datum: f.datum.value, start: hele ? null : start, einde: hele ? null : einde, klantId: f.klantId.value,
+      omschrijving: f.omschrijving.value.trim(), werfadres: f.werfadres.value.trim(), planId: f.planId.value, notitie: f.notitie.value.trim(), gewijzigdOp: nu() };
+    if (item) Object.assign(item, nieuw);
+    else dagplanning().push({ id: nieuwId(), aangemaaktOp: nu(), ...nieuw });
+    ui.plan.week = Math.round((maandagVan(new Date(nieuw.datum + 'T12:00')) - maandagVan(new Date())) / (7 * 864e5));
+    bewaar(); sluitModal(); toast('Klus ingepland'); toonDagplanning();
+  };
+}
+
+function vandaagGepland() {
+  const items = dagplanning().filter(d => d.datum === vandaag()).sort(sorteerDag);
+  if (!items.length) return '';
+  return `<div class="sectie-titel"><span>Vandaag gepland</span><a href="#/planning/dag">Dagplanning</a></div>
+    <a class="kaart dag-blok" href="#/planning/dag" style="display:block;color:inherit;text-decoration:none">${items.map(dagItemHtml).join('')}</a>`;
 }
 
 /* =====================================================================
