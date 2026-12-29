@@ -1,6 +1,6 @@
 'use strict';
 /* =====================================================================
-   Tijdregistratie – v0.17 (naam, logo en opslag per klant: zie config.js)
+   Tijdregistratie – v0.18 (naam, logo en opslag per klant: zie config.js)
    Eén bestand, geen build-stap. Gegevens worden lokaal bewaard
    (localStorage). In de Android-versie vervangen we enkel de laag
    "Opslag" door SQLite/Preferences; de rest blijft gelijk.
@@ -9,7 +9,7 @@
 /* ---------------- Opslag ---------------- */
 const APP = Object.assign({ naam: 'Tijdregistratie', kort: 'Tijdregistratie', slug: 'tijdregistratie', opslag: 'tijdregistratie',
   demoWerk: ['Extra werk', 'Herstelling', 'Spoedinterventie'] }, self.APP || {});
-const VERSIE = 'v0.17';
+const VERSIE = 'v0.18';
 const MATERIALEN = !!(APP.functies && APP.functies.materialen);
 const SLEUTEL = APP.opslag + '.v1';
 if (APP.accent2) document.documentElement.style.setProperty('--accent-2', APP.accent2);
@@ -311,7 +311,7 @@ function route() {
     uren: toonUren,
     registratie: () => toonRegForm(a === 'nieuw' ? null : a, b),
     facturatie: toonFacturatie,
-    planning: () => { if (a === 'dag') { ui.plan = { aantal: 6, verleden: false, ...(ui.plan || {}), modus: 'week', week: 0 }; } toonPlanning(); },
+    planning: () => { ui.plan = { aantal: 6, verleden: false, ...(ui.plan || {}), modus: 'week' }; if (a === 'dag') ui.plan.week = 0; toonPlanning(); },
     instellingen: toonInstellingen,
   };
   sluitModal();
@@ -1533,8 +1533,8 @@ function werkdagenIn(key) { const [y, m] = key.split('-').map(Number); let n = 0
 const fmtDagen = d => d.toLocaleString('nl-BE', { maximumFractionDigits: 1 }) + (d === 1 ? ' dag' : ' dagen');
 
 const planWissel = modus => `<div class="seg" style="margin:0 0 10px">
-      <label><input type="radio" name="planmodus" value="maand" ${modus === 'maand' ? 'checked' : ''}><span>Grove planning</span></label>
       <label><input type="radio" name="planmodus" value="week" ${modus === 'week' ? 'checked' : ''}><span>Dagplanning</span></label>
+      <label><input type="radio" name="planmodus" value="maand" ${modus === 'maand' ? 'checked' : ''}><span>Grove planning</span></label>
     </div>`;
 function bindPlanWissel() {
   $$('[name=planmodus]').forEach(r => r.onchange = () => { ui.plan.modus = r.value; toonPlanning(); });
@@ -1542,7 +1542,7 @@ function bindPlanWissel() {
 
 function toonPlanning() {
   ui.plan ||= { aantal: 6, verleden: false };
-  ui.plan.modus ||= 'maand';
+  ui.plan.modus ||= 'week';
   if (ui.plan.modus === 'week') return toonDagplanning();
   kader({ titel: 'Planning', tab: 'planning' });
   const p = ui.plan;
